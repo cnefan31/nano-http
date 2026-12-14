@@ -171,8 +171,19 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 | `GET /404` | 12.3k | 21.8k |
 | `health` 无 keepalive | 22.5k | 22.3k |
 
-同机交替 A/B（20000 请求 / 并发 100 / 5 轮，两套 AOT 产物都开默认日志）：
-`/api/health` NanoServer 53.1k vs NanoHttp 84.2k（**1.59x**）；其余路径 1.07x–1.20x。
+同机交替 A/B（20000 请求 / 并发 100，两套 AOT 产物交替压测，7 轮中位数）：
+
+| 路径 | NanoServer | NanoHttp | 倍数 |
+|---|---:|---:|---:|
+| `GET /api/health` | 50.7k | **96.6k** | **1.90x** |
+| `GET /tiny.txt` | 23.4k | **45.3k** | **1.93x** |
+| `GET /api/me`（JWT） | 42.8k | **90.5k** | **2.11x** |
+| `GET /api/di` | 43.6k | **91.6k** | **2.10x** |
+| `GET` 404 | 18.6k | 21.7k | 1.17x |
+| `health` 无 keepalive | 19.3k | 20.7k | 1.07x |
+
+（上表为双方都关访问日志；都开默认日志时为 health 1.89x、static 1.09x、JWT 1.23x、DI 1.22x。）
+优化前同口径为 health 1.59x。
 
 每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：空处理器 2,854 → **288 B**（-90%），
 1 头 + JSON 正文 3,278 → **288 B**，20 个头 8,813 → **1,512 B**。
