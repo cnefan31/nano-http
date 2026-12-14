@@ -33,6 +33,9 @@ nanohttp/
 ├─ samples/NanoHttp.Sample/  示例 + 可视化测试台（通用主机模式 + 独立模式）
 ├─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
 ├─ tools/security-test.sh    25 项安全回归脚本
+├─ tools/bench.sh            分路径压测（多轮中位数）
+├─ tools/bench-ab.sh         JIT vs NativeAOT 对照
+├─ tools/bench-compare.sh    与 NanoServer 同机交替 A/B 压测
 ├─ docs/API.md               API 手册（含与 NanoServer 差异表）
 └─ docs/PUBLISHING.md        NuGet 受信任发布（OIDC）配置与发布流程
 ```
@@ -152,6 +155,23 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 `dotnet publish -c Release -r osx-arm64 -p:PublishAot=true` 零 IL 警告。
 
 实测（osx-arm64，100 并发 / 5 万请求 / GET /api/health）：约 95k req/s。
+
+## 性能
+
+实测数据与对比见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
+摘要（Apple M1 Pro、macOS、NativeAOT、2000 请求 / 并发 50 / 3 轮中位数）：
+
+| 路径 | NanoHttp（默认日志） | NanoHttp（关访问日志） |
+|---|---:|---:|
+| `GET /api/health` | 66.7k req/s | 65.1k req/s |
+| `GET /tiny.txt` | 18.7k | 39.8k |
+| `GET /api/me`（JWT） | 20.2k | 66.9k |
+| `GET /api/di`（DI 作用域） | 21.5k | 65.3k |
+| `GET /404` | 12.3k | 21.8k |
+| `health` 无 keepalive | 22.5k | 22.3k |
+
+同机交替 A/B（20000 请求 / 并发 100 / 5 轮，两套 AOT 产物都开默认日志）：
+`/api/health` NanoServer 53.1k vs NanoHttp 84.2k（**1.59x**）；其余路径 1.07x–1.20x。
 
 ## 许可
 
