@@ -81,6 +81,35 @@ public class ServerTests
     }
 
     [Fact]
+    public async Task ConnectionCloseRequestGetsCloseResponseHeader()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("Connection: close", response);
+        Assert.DoesNotContain("Connection: keep-alive", response);
+    }
+
+    [Fact]
+    public async Task Http10WithoutKeepAliveGetsCloseResponseHeader()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+
+        string response = await server.RawAsync("GET / HTTP/1.0\r\n\r\n");
+        Assert.Contains("HTTP/1.0 200 OK", response);
+        Assert.Contains("Connection: close", response);
+    }
+
+    [Fact]
+    public async Task Http10WithKeepAliveGetsKeepAliveResponseHeader()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+
+        string response = await server.RawAsync("GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n", timeoutMs: 1200);
+        Assert.Contains("Connection: keep-alive", response);
+    }
+
+    [Fact]
     public async Task MissingHostIsRejected()
     {
         await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));

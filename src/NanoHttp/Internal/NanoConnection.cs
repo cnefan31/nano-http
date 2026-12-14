@@ -68,6 +68,7 @@ internal sealed class NanoConnection
     private bool _closeDelimited;
     private long _responseBytesWritten;
     private bool _closeAfterResponse;
+    private bool _requestKeepAlive = true;
     private bool _upgraded;
     private bool _continueSent;
     private int _requestCount;
@@ -102,7 +103,7 @@ internal sealed class NanoConnection
     /// <summary>运行连接循环，直至关闭。</summary>
     public async Task RunAsync()
     {
-        _readLoopTask = Task.Run(ReadLoopAsync);
+        _readLoopTask = ReadLoopAsync();
 
         try
         {
@@ -336,6 +337,10 @@ internal sealed class NanoConnection
             else if (connectionHeader.Contains("keep-alive", StringComparison.OrdinalIgnoreCase)) keepAlive = true;
         }
         if (_server.IsStopping) keepAlive = false;
+
+        // 记下来供响应头使用：客户端要求 close 时必须回 Connection: close，
+        // 否则客户端会以为连接可复用，而我们随即关闭——表现为对端复用旧连接失败。
+        _requestKeepAlive = keepAlive;
 
         // 请求体判定（等价 Http1MessageBody.For 的决策，但 HTTP/1-only、无升级体分支）。
         RequestBody? body = null;
@@ -597,7 +602,8 @@ internal sealed class NanoConnection
             _closeAfterResponse = true;
         }
 
-        if (_closeDelimited || _closeAfterResponse) _closeAfterResponse = true;
+        if (!_requestKeepAlive) _closeAfterResponse = true;
+        if (_closeDelimited) _closeAfterResponse = true;
 
         _headBuffer.Clear();
         string versionText = _parseState.Version == HttpVersion.Http10 ? "HTTP/1.0" : "HTTP/1.1";

@@ -161,7 +161,9 @@ public sealed class NanoHttpServer : IAsyncDisposable
             }
 
             long id = Interlocked.Increment(ref _connectionSequence);
-            _ = Task.Run(() => RunConnectionAsync(id, accepted, listener, ct));
+            // 直接在 accept 循环里发起（不 Task.Run）：少一次线程池排队，
+            // 短连接（Connection: close）高并发下 accept 不至于落后于 SYN 队列。
+            _ = RunConnectionAsync(id, accepted, listener, ct);
         }
     }
 
