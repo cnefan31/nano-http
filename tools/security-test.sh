@@ -2,8 +2,8 @@
 #
 # NanoHttp.Server 安全回归测试。
 #
-# 用法：./tools/security-test.sh [host] [port]
-# 默认：127.0.0.1 8091
+# 用法：./tools/security-test.sh [host] [port] [api-key]
+# 默认：127.0.0.1 8091 nanohttp-sample-secret
 #
 # 覆盖：畸形请求拒绝（请求行/头/版本/传输编码）、请求走私、路径穿越、
 # 隐藏文件、JWT 攻击、CORS 配置、WebSocket 鉴权。
@@ -11,6 +11,7 @@ set -uo pipefail
 
 HOST="${1:-127.0.0.1}"
 PORT="${2:-8091}"
+KEY="${3:-nanohttp-sample-secret}"
 BASE="http://$HOST:$PORT"
 
 PASS=0; FAIL=0; FAILED=""
@@ -83,7 +84,7 @@ expect "静态根外文件不可读 -> 401/404"      401 "$BASE/nlog.config"
 expect_absent "外部文件不可读" "root:" --path-as-is "$BASE/..%2F..%2F..%2F..%2Fetc%2Fpasswd"
 
 echo "[4] JWT 攻击"
-TOKEN=$(curl -sS --max-time 10 -X POST "$BASE/api/login" -d '{}' 2>/dev/null \
+TOKEN=$(curl -sS --max-time 10 -X POST "$BASE/api/login" -d "{\"apiKey\":\"$KEY\"}" 2>/dev/null \
         | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 if [ -n "$TOKEN" ]; then ok "登录取 token" "${TOKEN:0:16}..."; else bad "登录取 token" "非空" "空"; fi
 expect "有效 token -> 200"      200 -H "Authorization: Bearer $TOKEN" "$BASE/api/info"

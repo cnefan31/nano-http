@@ -30,7 +30,7 @@ nanohttp/
 ├─ src/NanoHttp.Server/      NanoHttp.Server（namespace NanoHttp.Server）
 │  ├─ NanoWebServer.cs       路由 / 中间件 / CORS / 鉴权 / 静态文件 / DI 作用域 / 访问日志
 │  ├─ Routing/ Middleware/ Security/ WebSockets/ Logging/ Hosting/ Http/
-├─ samples/NanoHttp.Sample/  示例（通用主机模式 + 独立模式）
+├─ samples/NanoHttp.Sample/  示例 + 可视化测试台（通用主机模式 + 独立模式）
 ├─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
 ├─ tools/security-test.sh    25 项安全回归脚本
 ├─ docs/API.md               API 手册（含与 NanoServer 差异表）
@@ -80,6 +80,27 @@ server.MapGet("/api/health", (req, res) => res.WriteAsync("ok"));
 server.Listen("127.0.0.1", 8090);
 await server.StartAsync();
 ```
+
+## 示例与测试台
+
+`samples/NanoHttp.Sample` 是一个完整能力测试台，浏览器打开 `http://127.0.0.1:8091/` 后：
+
+- 10 个分区：鉴权、健康与运行时、任务、文件、实时流、Cookie/上游/静态文件、DI 与后台任务、日志、服务端推送、全量自测、协议级自测。
+- **全量自测 48 项**：30 条 HTTP 端点用例（含 401/404/405/400 失败路径）+ 1 条 WebSocket 回声 + 14 条协议级（裸 socket）用例。
+- **协议级自测 14 项**：`/api/protocol/selftest` 用裸 socket 回打本机端口，验证缺少/重复/非法 Host、
+  HTTP/2.0 版本、非法/重复 Content-Length、Transfer-Encoding 非 chunked、obs-fold、TLS 握手打明文、
+  超长请求行（414）、超大头总量（431）、HTTP/1.0 无 Host 放行、自定义方法 405。
+- 后台任务（`/api/jobs`，`BackgroundService`）、服务端定时推送（`/ws` + `/api/push/*`）、
+  DI 三种生命周期探测（`/api/di`）、日志配置自检（`/api/logs/info`）。
+
+启动：
+
+```bash
+dotnet run --project samples/NanoHttp.Sample            # 通用主机模式
+dotnet run --project samples/NanoHttp.Sample -- --standalone
+```
+
+命令行安全回归：`./tools/security-test.sh 127.0.0.1 8091 nanohttp-sample-secret`（25 项）。
 
 ## 支持的 HTTP/1.1 行为
 

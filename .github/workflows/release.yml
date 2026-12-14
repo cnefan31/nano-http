@@ -72,6 +72,9 @@ jobs:
           fi
           chmod +x tools/security-test.sh
           ./tools/security-test.sh 127.0.0.1 8091
+          echo "=== 协议级自测（裸 socket） ==="
+          curl -sf --max-time 30 http://127.0.0.1:8091/api/protocol/selftest > /tmp/proto.json
+          python3 tools/proto-check.py /tmp/proto.json
           pkill -f nanohttp-sample || true
 
       - name: 打包
