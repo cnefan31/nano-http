@@ -7,6 +7,15 @@
 - **`NanoHttp.Server`**（服务端）：对外功能与 NanoServer 对齐 —— 路由、中间件管线、静态文件、JWT/Token 鉴权、
   CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger` 结构化日志、通用主机集成。
 
+## 安装
+
+```bash
+dotnet add package NanoHttp.Server
+dotnet add package NanoHttp
+```
+
+两个包均已发布到 nuget.org，版本 `1.0.0`。
+
 ## 结构
 
 ```
@@ -22,7 +31,10 @@ nanohttp/
 │  ├─ NanoWebServer.cs       路由 / 中间件 / CORS / 鉴权 / 静态文件 / DI 作用域 / 访问日志
 │  ├─ Routing/ Middleware/ Security/ WebSockets/ Logging/ Hosting/ Http/
 ├─ samples/NanoHttp.Sample/  示例（通用主机模式 + 独立模式）
-└─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
+├─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
+├─ tools/security-test.sh    25 项安全回归脚本
+├─ docs/API.md               API 手册（含与 NanoServer 差异表）
+└─ docs/PUBLISHING.md        NuGet 受信任发布（OIDC）配置与发布流程
 ```
 
 ## 快速开始
