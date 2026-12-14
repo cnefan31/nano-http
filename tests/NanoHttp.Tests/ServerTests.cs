@@ -1,0 +1,143 @@
+using System.Text;
+using NanoHttp.Http;
+using Xunit;
+
+namespace NanoHttp.Tests;
+
+/// <summary>真实 socket 的端到端测试。</summary>
+public class ServerTests
+{
+    [Fact]
+    public async Task GetReturnsBody()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+            res.WriteAsync("hello " + req.Path, ContentTypes.Plain));
+
+        string response = await server.RawAsync("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 40);
+        Assert.Contains("HTTP/1.1 200 OK", response);
+        Assert.Contains("hello /x", response);
+    }
+
+    [Fact]
+    public async Task KeepAliveServesTwoRequests()
+    {
+        int count = 0;
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            int n = Interlocked.Increment(ref count);
+            return res.WriteAsync("r" + n);
+        });
+
+        string response = await server.RawAsync(
+            "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            expectBytes: 500, timeoutMs: 2000);
+        Assert.Equal(2, count);
+        Assert.Contains("r1", response);
+        Assert.Contains("r2", response);
+    }
+
+    [Fact]
+    public async Task PostBodyIsReadable()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            string body = await new StreamReader(req.InputStream).ReadToEndAsync();
+            await res.WriteAsync("got:" + body);
+        });
+
+        string response = await server.RawAsync(
+            "POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            expectBytes: 40);
+        Assert.Contains("got:hello", response);
+    }
+
+    [Fact]
+    public async Task ChunkedRequestBodyIsReadable()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            string body = await new StreamReader(req.InputStream).ReadToEndAsync();
+            await res.WriteAsync("chunk:" + body);
+        });
+
+        string response = await server.RawAsync(
+            "POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            expectBytes: 40);
+        Assert.Contains("chunk:hello world", response);
+    }
+
+    [Fact]
+    public async Task ChunkedResponseWhenNoContentLength()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            await res.Body.WriteAsync(Encoding.UTF8.GetBytes("abc"));
+            await res.CompleteAsync();
+        });
+
+        string response = await server.RawAsync(
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 400);
+        Assert.Contains("Transfer-Encoding: chunked", response);
+        Assert.Contains("3\r\nabc\r\n", response);
+    }
+
+    [Fact]
+    public async Task MissingHostIsRejected()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        string response = await server.RawAsync("GET / HTTP/1.1\r\n\r\n", expectBytes: 20);
+        Assert.Contains("400 Bad Request", response);
+    }
+
+    [Fact]
+    public async Task InvalidContentLengthIsRejected()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        string response = await server.RawAsync(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: nope\r\n\r\n", expectBytes: 20);
+        Assert.Contains("400 Bad Request", response);
+    }
+
+    [Fact]
+    public async Task HandlerExceptionYields500()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => throw new InvalidOperationException("boom"));
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 20);
+        Assert.Contains("500 Internal Server Error", response);
+    }
+
+    [Fact]
+    public async Task QueryStringAndCookiesAreParsed()
+    {
+        string? value = null;
+        string? cookie = null;
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            value = req.Query.TryGetValue("a", out string? v) ? v : null;
+            cookie = req.GetCookie("session");
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /p?a=1&b=2 HTTP/1.1\r\nHost: a\r\nCookie: session=xyz\r\nConnection: close\r\n\r\n",
+            expectBytes: 20);
+        Assert.Equal("1", value);
+        Assert.Equal("xyz", cookie);
+    }
+
+    [Fact]
+    public async Task HeadRequestSuppressesBody()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            res.ContentLength = 4;
+            return res.Body.WriteAsync(Encoding.UTF8.GetBytes("abcd")).AsTask();
+        });
+
+        string response = await server.RawAsync(
+            "HEAD / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 40, timeoutMs: 1500);
+        Assert.Contains("Content-Length: 4", response);
+        Assert.DoesNotContain("abcd", response);
+    }
+}

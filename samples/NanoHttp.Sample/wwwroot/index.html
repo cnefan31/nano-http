@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>NanoHttp.Sample</title>
+<style>
+body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 2rem; max-width: 720px; }
+code { background: #f3f3f3; padding: 2px 4px; border-radius: 4px; }
+pre { background: #f3f3f3; padding: 1rem; border-radius: 8px; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>NanoHttp.Sample</h1>
+<p>由 NanoHttp.Server 提供（TCP Socket + Kestrel 移植解析器，无 HttpListener）。</p>
+<ul>
+<li><a href="/api/health">/api/health</a>（匿名）</li>
+<li><a href="/api/runtime">/api/runtime</a>（匿名）</li>
+<li><code>POST /api/login</code> 取 JWT</li>
+<li><a href="/api/info">/api/info</a>（需 Bearer）</li>
+</ul>
+<pre id="out">加载中...</pre>
+<script>
+(async () => {
+  const out = document.getElementById('out');
+  const show = (label, value) => { out.textContent += label + ': ' + value + '\n'; };
+  try {
+    const login = await fetch('/api/login', { method: 'POST', body: '{}' });
+    const { token } = await login.json();
+    show('token', token.slice(0, 24) + '...');
+    const info = await fetch('/api/info', { headers: { Authorization: 'Bearer ' + token } });
+    show('GET /api/info', await info.text());
+    const anon = await fetch('/api/info');
+    show('无 token 访问 /api/info', anon.status);
+    const runtime = await fetch('/api/runtime');
+    show('GET /api/runtime', await runtime.text());
+  } catch (e) {
+    show('error', e);
+  }
+})();
+</script>
+</body>
+</html>

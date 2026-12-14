@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <AssemblyName>NanoHttp.Server</AssemblyName>
+    <RootNamespace>NanoHttp.Server</RootNamespace>
+
+    <!-- NativeAOT：全库不使用反射 -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+  </PropertyGroup>
+
+  <!-- ==================== NuGet 包元数据 ==================== -->
+  <PropertyGroup>
+    <PackageId>NanoHttp.Server</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>cnefan31</Authors>
+    <Company>cnefan31</Company>
+    <Product>NanoHttp.Server</Product>
+    <Description>NanoHttp 服务端：基于 Socket 的 HTTP/1.1 服务器，提供路由、中间件、静态文件、JWT 鉴权、CORS、限流、SSRF 防护、WebSocket、结构化日志、每请求 DI 作用域与通用主机集成，支持 NativeAOT。</Description>
+    <PackageTags>webserver;http;http11;websocket;sse;aot;nativeaot;minimal;lightweight;jwt</PackageTags>
+    <PackageProjectUrl>https://github.com/cnefan31/nano-http</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/cnefan31/nano-http.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <!-- 源码链接与符号：便于调试 -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+
+    <!-- 可重现构建 -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NanoHttp/NanoHttp.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.13" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.13" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.13" />
+    <PackageReference Include="Microsoft.Extensions.Options" Version="10.0.13" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+    <None Include="../../docs/API.md" Pack="true" PackagePath="docs/" />
+  </ItemGroup>
+
+</Project>

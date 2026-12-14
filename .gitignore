@@ -1,0 +1,13 @@
+bin/
+obj/
+dist/
+logs/
+**/bin/
+**/obj/
+**/logs/
+.nuget/
+*.user
+.DS_Store
+
+# 本机专用 NuGet 配置（含与本机绑定的包缓存路径，不应共享）
+nuget.config

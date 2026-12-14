@@ -1,0 +1,24 @@
+NanoHttp
+========
+
+This product includes software adapted from dotnet/aspnetcore (Kestrel), tag v10.0.0.
+
+  Source: https://github.com/dotnet/aspnetcore
+  Path:   src/Servers/Kestrel/Core/src/Internal/Http/
+  License: MIT
+  Copyright (c) .NET Foundation and Contributors
+
+Files adapted (each retained its upstream copyright header and carries a
+"Modified for NanoHttp" note):
+
+  src/NanoHttp/Parsing/HttpParser.cs
+  src/NanoHttp/Parsing/HttpMethod.cs
+  src/NanoHttp/Parsing/HttpVersion.cs
+  src/NanoHttp/Parsing/RequestRejectionReason.cs
+  src/NanoHttp/Parsing/HttpCharacters.cs
+  src/NanoHttp/Parsing/HttpUtilities.cs
+  src/NanoHttp/Parsing/IHttpParser.cs
+  src/NanoHttp/Parsing/IHttpHeadersHandler.cs
+  src/NanoHttp/Parsing/IHttpRequestLineHandler.cs
+  src/NanoHttp/Parsing/SequenceExtensions.cs
+  src/NanoHttp/Parsing/NanoBadRequestException.cs

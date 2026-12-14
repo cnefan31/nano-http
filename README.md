@@ -1,0 +1,125 @@
+# NanoHttp
+
+零依赖的 HTTP/1.1 服务器库，面向 NativeAOT。
+
+- **`NanoHttp`**（核心）：TCP Socket 传输 + `System.IO.Pipelines` 读泵 + Kestrel 移植的 HTTP/1.1 解析器。
+  不依赖 ASP.NET Core，不依赖 `HttpListener`。
+- **`NanoHttp.Server`**（服务端）：对外功能与 NanoServer 对齐 —— 路由、中间件管线、静态文件、JWT/Token 鉴权、
+  CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger` 结构化日志、通用主机集成。
+
+## 结构
+
+```
+nanohttp/
+├─ src/NanoHttp/             核心传输与解析（namespace NanoHttp）
+│  ├─ NanoHttpServer.cs      监听、accept、TLS、优雅停机
+│  ├─ NanoHttpOptions.cs     选项；NanoHttpLimits 限额
+│  ├─ NanoListenOptions.cs   TLS / SslServerAuthenticationOptions
+│  ├─ Http/                  NanoRequest / NanoResponse / NanoHeaderCollection / ContentTypes
+│  ├─ Internal/              NanoConnection / RequestBody 解码泵 / 解析回调 / Date 头缓存
+│  └─ Parsing/               Kestrel 移植（MIT）：HttpParser、HttpUtilities、异常映射
+├─ src/NanoHttp.Server/      NanoHttp.Server（namespace NanoHttp.Server）
+│  ├─ NanoWebServer.cs       路由 / 中间件 / CORS / 鉴权 / 静态文件 / DI 作用域 / 访问日志
+│  ├─ Routing/ Middleware/ Security/ WebSockets/ Logging/ Hosting/ Http/
+├─ samples/NanoHttp.Sample/  示例（通用主机模式 + 独立模式）
+└─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
+```
+
+## 快速开始
+
+### 低层（NanoHttp）
+
+```csharp
+using NanoHttp;
+using NanoHttp.Http;
+
+await using var server = new NanoHttpServer();
+server.Handler = (req, res) => res.WriteAsync("hello " + req.Path);
+server.Listen(IPAddress.Loopback, 8090);
+await server.StartAsync();
+```
+
+### 服务端（NanoHttp.Server）
+
+```csharp
+builder.Services.AddNanoServer(o =>
+{
+    o.Host = "127.0.0.1";
+    o.Port = 8090;
+    o.JwtSecret = "secret";
+    o.EnableWebSocket = true;
+    o.StaticFilePrefix = "/";
+    o.StaticFileRoot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+    o.AnonymousPaths.Add("/api/health");
+}, server =>
+{
+    server.MapGet("/api/health", (req, res) => res.WriteAsync("ok"));
+});
+```
+
+独立模式（不用通用主机）：
+
+```csharp
+await using var server = new NanoWebServer();
+server.EnableWebSocket = true;
+server.UseJwtAuth("secret");
+server.AllowAnonymous("/api/health");
+server.MapGet("/api/health", (req, res) => res.WriteAsync("ok"));
+server.Listen("127.0.0.1", 8090);
+await server.StartAsync();
+```
+
+## 支持的 HTTP/1.1 行为
+
+| 项 | 状态 |
+|---|---|
+| keep-alive（HTTP/1.1 默认；1.0 需显式） | ✅ |
+| Content-Length 请求体 | ✅ |
+| Transfer-Encoding: chunked 请求体 | ✅ |
+| 100-continue（Expect 头） | ✅ |
+| pipelining（同连接按序处理） | ✅ |
+| HEAD / 204 / 304 无响应体 | ✅ |
+| 响应自动定长或 chunked（未知长度） | ✅ |
+| HTTPS（SslStream，ALPN http/1.1） | ✅ |
+| WebSocket 升级（RFC 6455，BCL WebSocket） | ✅ |
+| 优雅停机（等 drainTimeout，再强关） | ✅ |
+| 请求体未读完自动排空（防走私） | ✅ |
+| 非法请求拒绝（400/408/413/414/431/505） | ✅ |
+
+## 默认限额（`NanoHttpLimits`，对齐 Kestrel 文档 §6.3）
+
+| 项 | 默认值 |
+|---|---|
+| MaxConcurrentConnections | 1024 |
+| MaxRequestLineSize | 8 KB |
+| MaxRequestHeadersTotalSize | 32 KB |
+| MaxRequestHeaderCount | 100 |
+| MaxRequestBodySize | 30 MB |
+| RequestHeadersTimeout | 30 s |
+| KeepAliveTimeout | 130 s |
+| RequestBodyTimeout | 60 s |
+| MinRequestBodyDataRateBytesPerSecond | 240 B/s（宽限 5 s） |
+| MaxDrainBytes | 64 KB |
+| AddServerHeader / ServerHeader | true / "NanoHttp" |
+
+## 安全设计
+
+- 解析层移植 Kestrel v10.0.0：请求线/头校验、CL/TE 冲突判定、obs-fold 拒绝、chunked 畸形拒绝均同源。
+- Host 头必须唯一且语法合法（HTTP/1.1 缺失回 400；多个回 400）。
+- Transfer-Encoding 最终编码必须是 chunked，否则 400；TE 与 CL 同时存在时以 TE 为准。
+- `Expect: 100-continue` 只在首次读请求体时写出。
+- 路径解码 + 点段折叠在解析层完成，静态文件再做 `GetFullPath` + 根目录前缀校验。
+- 未读完的请求体自动排空（上限 `MaxDrainBytes`），超限直接关连接（防走私）。
+- 响应头管理字段（Content-Length / Transfer-Encoding / Connection / Date / Server）由连接层统一写出。
+
+## NativeAOT
+
+`IsAotCompatible=true` + `IsTrimmable=true`；全库无反射。
+示例使用 `JsonSerializerContext` 源生成 JSON（`SampleJson.cs`）。
+`dotnet publish -c Release -r osx-arm64 -p:PublishAot=true` 零 IL 警告。
+
+实测（osx-arm64，100 并发 / 5 万请求 / GET /api/health）：约 95k req/s。
+
+## 许可
+
+移植文件保留 .NET Foundation MIT 版权头，详见 `NOTICE`。

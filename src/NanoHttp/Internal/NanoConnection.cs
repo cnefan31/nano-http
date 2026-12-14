@@ -1,0 +1,825 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using NanoHttp.Http;
+using NanoHttp.Parsing;
+
+namespace NanoHttp.Internal;
+
+/// <summary>
+/// 单条连接的完整生命周期：读泵 → 解析 → 调用处理器 → 写响应 → keep-alive 循环。
+/// <para>
+/// 设计要点：
+/// ① 用 <see cref="Pipe"/> 承接 socket 读数，解析器是 Kestrel 的增量
+///   <see cref="HttpParser{TRequestHandler}"/>，可跨 ReadResult 续解析；
+/// ② 请求体由独立的解码泵（<see cref="RequestBody"/>）按 Content-Length / chunked 解帧，
+///   上层拿到的是普通 <see cref="Stream"/>；
+/// ③ 响应首写后才定帧（定长 / chunked / 连接关闭界定），与 HttpListener 行为一致；
+/// ④ keep-alive 判定对齐 RFC 9112：HTTP/1.1 默认开，显式 close 关，1.0 需显式 keep-alive。
+/// </para>
+/// </summary>
+internal sealed class NanoConnection
+{
+    private const byte ByteCR = (byte)'\r';
+    private const byte ByteLF = (byte)'\n';
+
+    private static readonly byte[] ContinueResponseBytes = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+    private static readonly byte[] ChunkTerminator = Encoding.ASCII.GetBytes("0\r\n\r\n");
+
+    private readonly Socket _socket;
+    private readonly Stream _stream;
+    private readonly NanoHttpOptions _options;
+    private readonly NanoHttpLimits _limits;
+    private readonly ILogger _logger;
+    private readonly NanoHttpServer _server;
+    private readonly CancellationTokenSource _connectionCts;
+    private readonly CancellationToken _connectionCt;
+
+    private readonly Pipe _inputPipe = new(new PipeOptions(
+        pauseWriterThreshold: 128 * 1024,
+        resumeWriterThreshold: 64 * 1024,
+        minimumSegmentSize: 4096,
+        useSynchronizationContext: false));
+
+    private readonly HttpParser<NanoHttp1ParsingHandler> _parser = new();
+    private readonly RequestParseState _parseState = new();
+    private readonly NanoHeaderCollection _requestHeaders = new();
+    private readonly NanoHttp1ParsingHandler _handler;
+    private readonly ArrayBufferWriter<byte> _headBuffer = new(1024);
+    private readonly DateHeaderCache _dateCache;
+
+    private Task? _readLoopTask;
+    private Task? _outputPumpTask;
+
+    private NanoRequest? _request;
+    private NanoResponse? _response;
+    private RequestBody? _requestBody;
+
+    private bool _hasStartLine;
+    private bool _responseStarted;
+    private bool _responseCompleted;
+    private bool _suppressBody;
+    private bool _chunkedResponse;
+    private bool _closeDelimited;
+    private long _responseBytesWritten;
+    private bool _closeAfterResponse;
+    private bool _upgraded;
+    private bool _continueSent;
+    private int _requestCount;
+
+    public NanoConnection(Socket socket, Stream stream, NanoHttpServer server, NanoHttpOptions options, ILogger logger, DateHeaderCache dateCache, CancellationToken serverCt)
+    {
+        _socket = socket;
+        _stream = stream;
+        _server = server;
+        _options = options;
+        _limits = options.Limits;
+        _logger = logger;
+        _dateCache = dateCache;
+        _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        _connectionCt = _connectionCts.Token;
+        _handler = new NanoHttp1ParsingHandler(_parseState, _requestHeaders, _limits, validateHost: true);
+
+        EndPoint? remote = null;
+        try { remote = socket.RemoteEndPoint; } catch (SocketException) { }
+        RemoteEndPoint = remote as IPEndPoint;
+
+        EndPoint? local = null;
+        try { local = socket.LocalEndPoint; } catch (SocketException) { }
+        LocalEndPoint = local as IPEndPoint;
+    }
+
+    public IPEndPoint? RemoteEndPoint { get; }
+    public IPEndPoint? LocalEndPoint { get; }
+    public bool IsHttps { get; init; }
+    public bool ResponseStarted => _responseStarted;
+
+    /// <summary>运行连接循环，直至关闭。</summary>
+    public async Task RunAsync()
+    {
+        _readLoopTask = Task.Run(ReadLoopAsync);
+
+        try
+        {
+            while (!_connectionCt.IsCancellationRequested)
+            {
+                bool keepAlive;
+                try
+                {
+                    keepAlive = await ProcessRequestAsync().ConfigureAwait(false);
+                }
+                catch (NanoBadRequestException ex)
+                {
+                    NanoLogging.RequestRejected(_logger, ex.StatusCode, ex.Reason.ToString(), ex.Message);
+                    await WriteSimpleErrorAsync(ex.StatusCode, ex.Message).ConfigureAwait(false);
+                    break;
+                }
+
+                if (!keepAlive) break;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+            // 客户端断开 / 被取消：正常终止。
+        }
+        catch (Exception ex)
+        {
+            NanoLogging.ConnectionError(_logger, ex);
+        }
+        finally
+        {
+            await CleanupAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>外部请求关闭（优雅停机/超时）。</summary>
+    public void Close()
+    {
+        try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
+        try { _socket.Shutdown(SocketShutdown.Both); } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+        try { _socket.Close(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>连接是否空闲（无在途请求），用于优雅停机判断。</summary>
+    public bool IsIdle => _request is null;
+
+    // ---------------- 读泵 ----------------
+
+    private async Task ReadLoopAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                Memory<byte> memory = _inputPipe.Writer.GetMemory(_limits.ReadBufferSize);
+                int read = await _stream.ReadAsync(memory, _connectionCt).ConfigureAwait(false);
+                if (read == 0) break;
+
+                _inputPipe.Writer.Advance(read);
+                FlushResult flush = await _inputPipe.Writer.FlushAsync(_connectionCt).ConfigureAwait(false);
+                if (flush.IsCompleted) break;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            NanoLogging.ConnectionError(_logger, ex);
+        }
+        finally
+        {
+            _inputPipe.Writer.Complete();
+        }
+    }
+
+    // ---------------- 请求处理 ----------------
+
+    private async ValueTask<bool> ProcessRequestAsync()
+    {
+        _hasStartLine = false;
+        _parseState.Reset();
+        _requestHeaders.Clear();
+        _requestBody = null;
+
+        // 首个请求用 RequestHeadersTimeout；复用连接空闲用 KeepAliveTimeout（Kestrel 同语义）。
+        long now = Environment.TickCount64;
+        long keepAliveBudget = _requestCount == 0
+            ? (long)_limits.RequestHeadersTimeout.TotalMilliseconds
+            : (long)_limits.KeepAliveTimeout.TotalMilliseconds;
+        long deadline = now + keepAliveBudget;
+        bool sawFirstByte = false;
+
+        bool headDone = false;
+        int remainingHeaderBytes = _limits.MaxRequestHeadersTotalSize + 2;
+
+        // 一个请求一个 CTS（而不是每次读一个），读超时用 CancelAfter 重挂。
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_connectionCt);
+
+        while (!headDone)
+        {
+            TimeSpan wait = TimeSpan.FromMilliseconds(Math.Max(1, deadline - Environment.TickCount64));
+            ReadResult result;
+            readCts.CancelAfter(wait);
+            try
+            {
+                result = await _inputPipe.Reader.ReadAsync(readCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (_connectionCt.IsCancellationRequested) throw;
+                if (!sawFirstByte && _requestCount > 0)
+                {
+                    // keep-alive 空闲超时：静默关闭。
+                    return false;
+                }
+                throw NanoBadRequestExceptionFactory.GetException(RequestRejectionReason.RequestHeadersTimeout);
+            }
+
+            var reader = new SequenceReader<byte>(result.Buffer);
+            try
+            {
+                if (!sawFirstByte)
+                {
+                    sawFirstByte = true;
+                    deadline = Environment.TickCount64 + (long)_limits.RequestHeadersTimeout.TotalMilliseconds;
+                }
+
+                if (!_hasStartLine)
+                {
+                    if (reader.TryPeek(out byte first) && (first == ByteCR || first == ByteLF))
+                    {
+                        reader.AdvancePastAny(ByteCR, ByteLF);
+                    }
+
+                    if (reader.Remaining > 0)
+                    {
+                        if (reader.Remaining >= _limits.MaxRequestLineSize)
+                        {
+                            ReadOnlySequence<byte> trimmed = result.Buffer.Slice(reader.Position, _limits.MaxRequestLineSize);
+                            var trimmedReader = new SequenceReader<byte>(trimmed);
+                            if (!_parser.ParseRequestLine(_handler, ref trimmedReader))
+                            {
+                                throw NanoBadRequestExceptionFactory.GetException(RequestRejectionReason.RequestLineTooLong);
+                            }
+                            reader.Advance(trimmedReader.Consumed);
+                            _hasStartLine = true;
+                        }
+                        else if (_parser.ParseRequestLine(_handler, ref reader))
+                        {
+                            _hasStartLine = true;
+                        }
+                    }
+                }
+
+                if (_hasStartLine)
+                {
+                    if (reader.Remaining > remainingHeaderBytes)
+                    {
+                        ReadOnlySequence<byte> trimmed = result.Buffer.Slice(reader.Position, Math.Min(reader.Remaining, remainingHeaderBytes));
+                        var trimmedReader = new SequenceReader<byte>(trimmed);
+                        try
+                        {
+                            if (!_parser.ParseHeaders(_handler, ref trimmedReader))
+                            {
+                                throw NanoBadRequestExceptionFactory.GetException(RequestRejectionReason.HeadersExceedMaxTotalSize);
+                            }
+                            headDone = true;
+                            reader.Advance(trimmedReader.Consumed);
+                        }
+                        finally
+                        {
+                            remainingHeaderBytes -= (int)trimmedReader.Consumed;
+                        }
+                    }
+                    else
+                    {
+                        long before = reader.Consumed;
+                        headDone = _parser.ParseHeaders(_handler, ref reader);
+                        remainingHeaderBytes -= (int)(reader.Consumed - before);
+                    }
+                }
+            }
+            finally
+            {
+                _inputPipe.Reader.AdvanceTo(reader.Position, headDone ? reader.Position : result.Buffer.End);
+            }
+
+            if (!headDone)
+            {
+                if (result.IsCompleted)
+                {
+                    // 对方已关闭连接：未发任何数据视为正常关闭，否则是畸形请求。
+                    if (!sawFirstByte || (_requestCount == 0 && !_hasStartLine && result.Buffer.IsEmpty))
+                    {
+                        return false;
+                    }
+                    throw NanoBadRequestExceptionFactory.GetException(
+                        _hasStartLine ? RequestRejectionReason.MalformedRequestInvalidHeaders : RequestRejectionReason.InvalidRequestLine);
+                }
+
+                if (sawFirstByte && _requestCount > 0 && !_hasStartLine && result.Buffer.IsEmpty)
+                {
+                    return false;
+                }
+            }
+        }
+
+        // 请求头读完：撤掉读超时定时器，后续由请求体超时与连接取消负责。
+        readCts.CancelAfter(Timeout.Infinite);
+
+        _requestCount++;
+        return await DispatchRequestAsync().ConfigureAwait(false);
+    }
+
+    private async ValueTask<bool> DispatchRequestAsync()
+    {
+        _responseStarted = false;
+        _responseCompleted = false;
+        _suppressBody = false;
+        _chunkedResponse = false;
+        _closeDelimited = false;
+        _responseBytesWritten = 0;
+        _continueSent = false;
+
+        // keep-alive 默认：1.1 开，1.0 关；再按 Connection 头调整。
+        bool keepAlive = _parseState.Version != HttpVersion.Http10;
+        string? connectionHeader = _requestHeaders["Connection"];
+        if (!string.IsNullOrEmpty(connectionHeader))
+        {
+            if (connectionHeader.Contains("close", StringComparison.OrdinalIgnoreCase)) keepAlive = false;
+            else if (connectionHeader.Contains("keep-alive", StringComparison.OrdinalIgnoreCase)) keepAlive = true;
+        }
+        if (_server.IsStopping) keepAlive = false;
+
+        // 请求体判定（等价 Http1MessageBody.For 的决策，但 HTTP/1-only、无升级体分支）。
+        RequestBody? body = null;
+        if (_parseState.HasTransferEncoding && _parseState.TransferEncodingChunked)
+        {
+            body = new RequestBody(_inputPipe.Reader, -1, chunked: true, _connectionCt, _limits, EnsureContinueSent);
+        }
+        else if (_parseState.ContentLength > 0)
+        {
+            if (_parseState.ContentLength > _limits.MaxRequestBodySize)
+            {
+                throw NanoBadRequestExceptionFactory.GetException(
+                    RequestRejectionReason.RequestBodyTooLarge,
+                    _limits.MaxRequestBodySize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            body = new RequestBody(_inputPipe.Reader, _parseState.ContentLength, chunked: false, _connectionCt, _limits, EnsureContinueSent);
+        }
+
+        _requestBody = body;
+
+        var request = new NanoRequest(this)
+        {
+            Method = _parseState.Method,
+            Target = _parseState.Target,
+            Path = _parseState.Path,
+            QueryString = _parseState.QueryString,
+            HttpVersion = _parseState.Version,
+            Scheme = IsHttps ? "https" : "http",
+            Host = _parseState.Host,
+            RemoteEndPoint = RemoteEndPoint,
+            LocalEndPoint = LocalEndPoint,
+            RequestAborted = _connectionCt,
+            ContentLength64 = body is null ? 0 : body.ContentLength,
+            HasEntityBody = body is not null,
+            InputStream = body?.Stream ?? Stream.Null,
+        };
+        foreach (KeyValuePair<string, string> header in _requestHeaders.EnumerateAll())
+        {
+            request.Headers.Add(header.Key, header.Value);
+        }
+
+        var response = new NanoResponse(this);
+        _request = request;
+        _response = response;
+
+        NanoRequestHandler? handler = _server.Handler;
+        if (handler is not null)
+        {
+            try
+            {
+                await handler(request, response).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                NanoLogging.HandlerError(_logger, ex);
+                if (!_responseStarted)
+                {
+                    response.StatusCode = 500;
+                    response.Headers["Content-Type"] = Http.ContentTypes.Plain;
+                    try { await response.WriteAsync("Internal Server Error", Http.ContentTypes.Plain, 500).ConfigureAwait(false); }
+                    catch (Exception writeEx) when (writeEx is IOException or SocketException or ObjectDisposedException or OperationCanceledException) { }
+                }
+                else
+                {
+                    await AbortAsync().ConfigureAwait(false);
+                    return false;
+                }
+            }
+        }
+
+        if (!_responseCompleted)
+        {
+            await response.CompleteAsync().ConfigureAwait(false);
+        }
+
+        if (_upgraded)
+        {
+            return false;
+        }
+
+        // 未读完的请求体必须排空（有上限），否则关闭连接——防请求走私。
+        bool drained = await DrainBodyAsync().ConfigureAwait(false);
+
+        _request = null;
+        _response = null;
+
+        if (_requestBody is not null)
+        {
+            await _requestBody.DisposeAsync().ConfigureAwait(false);
+            _requestBody = null;
+        }
+
+        if (_closeAfterResponse || _closeDelimited || !drained) return false;
+        return keepAlive;
+    }
+
+    /// <summary>排空未消费的请求体。返回 false 表示残留过多，必须关闭连接。</summary>
+    internal async ValueTask<bool> DrainBodyAsync()
+    {
+        if (_requestBody is null) return true;
+        if (_requestBody.IsCompleted) return true;
+
+        long drained = 0;
+        byte[] buffer = new byte[4096];
+        try
+        {
+            while (true)
+            {
+                int read = await _requestBody.Stream.ReadAsync(buffer, _connectionCt).ConfigureAwait(false);
+                if (read == 0) return true;
+                drained += read;
+                if (drained > _limits.MaxDrainBytes) return false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or NanoBadRequestException)
+        {
+            return false;
+        }
+    }
+
+    private void EnsureContinueSent()
+    {
+        if (_continueSent || !_parseState.ExpectContinue) return;
+        _continueSent = true;
+
+        try
+        {
+            _stream.Write(ContinueResponseBytes, 0, ContinueResponseBytes.Length);
+            _stream.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>解析失败时写一条简短的错误响应（不再解析请求体）。</summary>
+    private async Task WriteSimpleErrorAsync(int status, string message)
+    {
+        if (_responseStarted) return;
+
+        try
+        {
+            byte[] body = Encoding.UTF8.GetBytes(message + "\n");
+            _headBuffer.Clear();
+            AppendAscii($"HTTP/1.1 {status} {ReasonPhrases.Get(status)}\r\n");
+            AppendAscii($"Date: {_dateCache.Get()}\r\n");
+            if (_limits.AddServerHeader) AppendAscii($"Server: {_limits.ServerHeader}\r\n");
+            AppendAscii("Content-Type: text/plain; charset=utf-8\r\n");
+            AppendAscii($"Content-Length: {body.Length}\r\n");
+            AppendAscii("Connection: close\r\n\r\n");
+            await _stream.WriteAsync(_headBuffer.WrittenMemory).ConfigureAwait(false);
+            if (!_parseState.MethodKind.Equals(HttpMethod.Head))
+            {
+                await _stream.WriteAsync(body).ConfigureAwait(false);
+            }
+            await _stream.FlushAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+    }
+
+    // ---------------- 响应写出 ----------------
+
+    private Stream? _responseBodyStream;
+
+    /// <summary>响应体写入流。首次访问时创建，写入即触发响应头写出。</summary>
+    internal Stream ResponseBodyStream => _responseBodyStream ??= new ResponseBodyStream(this);
+
+    internal async ValueTask WriteBodyAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        if (data.IsEmpty) return;
+
+        await EnsureResponseStartedAsync(ct).ConfigureAwait(false);
+        if (_suppressBody) return;
+
+        if (_chunkedResponse)
+        {
+            await WriteChunkAsync(data, ct).ConfigureAwait(false);
+            return;
+        }
+
+        long? limit = _response?.ContentLength;
+        if (limit is long max && _responseBytesWritten + data.Length > max)
+        {
+            throw new InvalidOperationException("写入的字节数超过了 Content-Length。");
+        }
+
+        _responseBytesWritten += data.Length;
+        await _stream.WriteAsync(data, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
+    {
+        Span<byte> prefix = stackalloc byte[16];
+        data.Length.TryFormat(prefix, out int written, "x");
+        prefix[written++] = ByteCR;
+        prefix[written++] = ByteLF;
+
+        byte[] buffer = new byte[written + data.Length + 2];
+        prefix[..written].CopyTo(buffer);
+        data.Span.CopyTo(buffer.AsSpan(written));
+        buffer[written + data.Length] = ByteCR;
+        buffer[written + data.Length + 1] = ByteLF;
+
+        await _stream.WriteAsync(buffer, ct).ConfigureAwait(false);
+        _responseBytesWritten += data.Length;
+    }
+
+    internal async ValueTask EnsureResponseStartedAsync(CancellationToken ct)
+    {
+        if (_responseStarted) return;
+
+        NanoResponse response = _response ?? throw new InvalidOperationException("当前没有活动响应。");
+        int status = response.StatusCode;
+
+        if (response.ContentLength is null
+            && response.Headers.TryGetValue("Content-Length", out string? clText)
+            && long.TryParse(clText, out long parsedCl)
+            && parsedCl >= 0)
+        {
+            response.ContentLength = parsedCl;
+        }
+
+        bool isHead = _parseState.MethodKind == HttpMethod.Head;
+        bool statusHasNoBody = status is 204 or 304 || (status >= 100 && status < 200);
+
+        _suppressBody = isHead || statusHasNoBody;
+
+        string? contentLengthText;
+        if (status == 204)
+        {
+            contentLengthText = null;
+            _chunkedResponse = false;
+        }
+        else if (response.ContentLength is long cl)
+        {
+            contentLengthText = cl.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        else if (_suppressBody)
+        {
+            contentLengthText = "0";
+        }
+        else if (_parseState.Version == HttpVersion.Http11)
+        {
+            contentLengthText = null;
+            _chunkedResponse = true;
+        }
+        else
+        {
+            contentLengthText = null;
+            _closeDelimited = true;
+        }
+
+        string? handlerConnection = response.Headers["Connection"];
+        if (!string.IsNullOrEmpty(handlerConnection)
+            && handlerConnection.Contains("close", StringComparison.OrdinalIgnoreCase))
+        {
+            _closeAfterResponse = true;
+        }
+
+        if (_closeDelimited || _closeAfterResponse) _closeAfterResponse = true;
+
+        _headBuffer.Clear();
+        string versionText = _parseState.Version == HttpVersion.Http10 ? "HTTP/1.0" : "HTTP/1.1";
+        AppendAscii($"{versionText} {status} {ReasonPhrases.Get(status)}\r\n");
+        AppendAscii($"Date: {_dateCache.Get()}\r\n");
+        if (_limits.AddServerHeader) AppendAscii($"Server: {_limits.ServerHeader}\r\n");
+
+        foreach (KeyValuePair<string, string> header in response.Headers.EnumerateAll())
+        {
+            if (IsManagedHeader(header.Key)) continue;
+            AppendAscii($"{header.Key}: {header.Value}\r\n");
+        }
+
+        if (contentLengthText is not null)
+        {
+            AppendAscii($"Content-Length: {contentLengthText}\r\n");
+        }
+        else if (_chunkedResponse)
+        {
+            AppendAscii("Transfer-Encoding: chunked\r\n");
+        }
+
+        AppendAscii(_closeAfterResponse ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n");
+
+        _responseStarted = true;
+        await _stream.WriteAsync(_headBuffer.WrittenMemory, ct).ConfigureAwait(false);
+    }
+
+    private static bool IsManagedHeader(string name)
+        => name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Connection", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Date", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Server", StringComparison.OrdinalIgnoreCase);
+
+    internal async ValueTask CompleteResponseAsync(CancellationToken ct)
+    {
+        await EnsureResponseStartedAsync(ct).ConfigureAwait(false);
+        if (_responseCompleted) return;
+        _responseCompleted = true;
+
+        if (_chunkedResponse && !_suppressBody && !_closeDelimited)
+        {
+            await _stream.WriteAsync(ChunkTerminator, ct).ConfigureAwait(false);
+        }
+
+        await _stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    internal async ValueTask AbortAsync()
+    {
+        _closeAfterResponse = true;
+        try
+        {
+            if (_responseStarted && _chunkedResponse)
+            {
+                // 尽量把已写出的 chunked 响应收尾，避免客户端挂起。
+                await _stream.WriteAsync(ChunkTerminator, CancellationToken.None).ConfigureAwait(false);
+                await _stream.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+
+        Close();
+    }
+
+    private void AppendAscii(string text)
+    {
+        Span<byte> span = _headBuffer.GetSpan(Encoding.UTF8.GetMaxByteCount(text.Length));
+        int written = Encoding.UTF8.GetBytes(text, span);
+        _headBuffer.Advance(written);
+    }
+
+    // ---------------- WebSocket 升级 ----------------
+
+    internal async Task<WebSocket> UpgradeToWebSocketAsync(string? subProtocol, CancellationToken ct)
+    {
+        if (_upgraded) throw new InvalidOperationException("该连接已升级为 WebSocket。");
+
+        string? key = _requestHeaders["Sec-WebSocket-Key"];
+        string? secVersion = _requestHeaders["Sec-WebSocket-Version"];
+        if (string.IsNullOrEmpty(key) || !string.Equals(secVersion, "13", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("WebSocket 握手请求不合法（缺少 Sec-WebSocket-Key 或版本不是 13）。");
+        }
+
+        string accept = ComputeSecWebSocketAccept(key);
+
+        _headBuffer.Clear();
+        AppendAscii("HTTP/1.1 101 Switching Protocols\r\n");
+        AppendAscii("Upgrade: websocket\r\n");
+        AppendAscii("Connection: Upgrade\r\n");
+        AppendAscii($"Sec-WebSocket-Accept: {accept}\r\n");
+        if (!string.IsNullOrEmpty(subProtocol))
+        {
+            AppendAscii($"Sec-WebSocket-Protocol: {subProtocol}\r\n");
+        }
+        AppendAscii("\r\n");
+
+        _responseStarted = true;
+        _upgraded = true;
+        _closeAfterResponse = true;
+        _suppressBody = true;
+
+        await _stream.WriteAsync(_headBuffer.WrittenMemory, ct).ConfigureAwait(false);
+        await _stream.FlushAsync(ct).ConfigureAwait(false);
+
+        var outputPipe = new Pipe(new PipeOptions(
+            pauseWriterThreshold: 64 * 1024,
+            resumeWriterThreshold: 16 * 1024,
+            minimumSegmentSize: 4096,
+            useSynchronizationContext: false));
+
+        _outputPumpTask = Task.Run(() => OutputPumpAsync(outputPipe.Reader));
+
+        var duplex = new PipeDuplexStream(_inputPipe.Reader, outputPipe.Writer);
+        return WebSocket.CreateFromStream(duplex, new WebSocketCreationOptions
+        {
+            IsServer = true,
+            SubProtocol = subProtocol,
+            KeepAliveInterval = TimeSpan.FromSeconds(30),
+        });
+    }
+
+    private async Task OutputPumpAsync(PipeReader reader)
+    {
+        try
+        {
+            while (true)
+            {
+                ReadResult result = await reader.ReadAsync(_connectionCt).ConfigureAwait(false);
+                ReadOnlySequence<byte> buffer = result.Buffer;
+                foreach (ReadOnlyMemory<byte> segment in buffer)
+                {
+                    await _stream.WriteAsync(segment, _connectionCt).ConfigureAwait(false);
+                }
+                await _stream.FlushAsync(_connectionCt).ConfigureAwait(false);
+                reader.AdvanceTo(buffer.End);
+                if (result.IsCompleted) break;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+        }
+        finally
+        {
+            reader.Complete();
+        }
+    }
+
+    private static string ComputeSecWebSocketAccept(string key)
+    {
+        const string magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        byte[] hash = SHA1.HashData(Encoding.ASCII.GetBytes(key + magic));
+        return Convert.ToBase64String(hash);
+    }
+
+    // ---------------- 清理 ----------------
+
+    private async Task CleanupAsync()
+    {
+        try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
+
+        if (_requestBody is not null)
+        {
+            await _requestBody.DisposeAsync().ConfigureAwait(false);
+            _requestBody = null;
+        }
+
+        if (_readLoopTask is not null)
+        {
+            try { await _readLoopTask.ConfigureAwait(false); } catch { /* 读泵已自行吞异常 */ }
+            _readLoopTask = null;
+        }
+
+        if (_outputPumpTask is not null)
+        {
+            try { await _outputPumpTask.ConfigureAwait(false); } catch { }
+            _outputPumpTask = null;
+        }
+
+        try { _inputPipe.Reader.Complete(); } catch (InvalidOperationException) { }
+        try { _inputPipe.Writer.Complete(); } catch (InvalidOperationException) { }
+
+        try { _stream.Dispose(); } catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+        try { _socket.Close(); } catch (ObjectDisposedException) { }
+
+        _connectionCts.Dispose();
+        _server.UnregisterConnection(this);
+    }
+}
+
+/// <summary>响应体流：把写入字节转交给 <see cref="NanoConnection"/>。</summary>
+internal sealed class ResponseBodyStream : Stream
+{
+    private readonly NanoConnection _connection;
+
+    public ResponseBodyStream(NanoConnection connection) => _connection = connection;
+
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await _connection.WriteBodyAsync(buffer, cancellationToken).ConfigureAwait(false);
+    }
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override void Write(byte[] buffer, int offset, int count)
+        => WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+}

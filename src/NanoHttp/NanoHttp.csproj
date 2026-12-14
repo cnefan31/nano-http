@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <AssemblyName>NanoHttp</AssemblyName>
+    <RootNamespace>NanoHttp</RootNamespace>
+
+    <!-- NativeAOT：全库不使用反射 -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+  </PropertyGroup>
+
+  <!-- ==================== NuGet 包元数据 ==================== -->
+  <PropertyGroup>
+    <PackageId>NanoHttp</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>cnefan31</Authors>
+    <Company>cnefan31</Company>
+    <Product>NanoHttp</Product>
+    <Description>零依赖的轻量 HTTP/1.1 协议核心：自建 Socket + System.IO.Pipelines 传输，解析层移植自 Kestrel（MIT）。包含请求/响应模型、Content-Length 与 chunked 解码、TLS、WebSocket 升级、限额与优雅停机，支持 NativeAOT。</Description>
+    <PackageTags>http;http11;server;kestrel;websocket;tls;aot;nativeaot;minimal;lightweight</PackageTags>
+    <PackageProjectUrl>https://github.com/cnefan31/nano-http</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/cnefan31/nano-http.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <!-- 源码链接与符号：便于调试 -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+
+    <!-- 可重现构建 -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.13" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+    <None Include="../../docs/API.md" Pack="true" PackagePath="docs/" />
+  </ItemGroup>
+
+</Project>
