@@ -28,7 +28,11 @@ internal sealed class TestServer : IAsyncDisposable
         return new TestServer(server, server.BoundEndpoints[0].Port);
     }
 
-    public async Task<string> RawAsync(string request, int expectBytes = 0, int timeoutMs = 3000)
+    /// <summary>
+    /// 走裸 socket 发一段原始请求文本，读到连接关闭（或超时）为止。
+    /// 不按字节数提前截断——响应头本身就可能超过几十字节，提前返回会读到半截响应。
+    /// </summary>
+    public async Task<string> RawAsync(string request, int timeoutMs = 3000)
     {
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         await socket.ConnectAsync(IPAddress.Loopback, Port).ConfigureAwait(false);
@@ -47,8 +51,6 @@ internal sealed class TestServer : IAsyncDisposable
                 int read = await stream.ReadAsync(buffer, cts.Token).ConfigureAwait(false);
                 if (read == 0) break;
                 sb.Append(Encoding.ASCII.GetString(buffer, 0, read));
-                if (expectBytes > 0 && sb.Length >= expectBytes) break;
-                if (cts.IsCancellationRequested) break;
             }
         }
         catch (OperationCanceledException)

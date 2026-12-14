@@ -13,7 +13,7 @@ public class ServerTests
         await using var server = await TestServer.StartAsync((req, res) =>
             res.WriteAsync("hello " + req.Path, ContentTypes.Plain));
 
-        string response = await server.RawAsync("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 40);
+        string response = await server.RawAsync("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
         Assert.Contains("HTTP/1.1 200 OK", response);
         Assert.Contains("hello /x", response);
     }
@@ -30,7 +30,7 @@ public class ServerTests
 
         string response = await server.RawAsync(
             "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
-            expectBytes: 500, timeoutMs: 2000);
+            timeoutMs: 2000);
         Assert.Equal(2, count);
         Assert.Contains("r1", response);
         Assert.Contains("r2", response);
@@ -46,8 +46,7 @@ public class ServerTests
         });
 
         string response = await server.RawAsync(
-            "POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-            expectBytes: 40);
+            "POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
         Assert.Contains("got:hello", response);
     }
 
@@ -62,8 +61,7 @@ public class ServerTests
 
         string response = await server.RawAsync(
             "POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
-            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
-            expectBytes: 40);
+            "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
         Assert.Contains("chunk:hello world", response);
     }
 
@@ -77,7 +75,7 @@ public class ServerTests
         });
 
         string response = await server.RawAsync(
-            "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 400);
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
         Assert.Contains("Transfer-Encoding: chunked", response);
         Assert.Contains("3\r\nabc\r\n", response);
     }
@@ -86,7 +84,7 @@ public class ServerTests
     public async Task MissingHostIsRejected()
     {
         await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
-        string response = await server.RawAsync("GET / HTTP/1.1\r\n\r\n", expectBytes: 20);
+        string response = await server.RawAsync("GET / HTTP/1.1\r\n\r\n");
         Assert.Contains("400 Bad Request", response);
     }
 
@@ -95,7 +93,7 @@ public class ServerTests
     {
         await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
         string response = await server.RawAsync(
-            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: nope\r\n\r\n", expectBytes: 20);
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: nope\r\n\r\n");
         Assert.Contains("400 Bad Request", response);
     }
 
@@ -103,7 +101,7 @@ public class ServerTests
     public async Task HandlerExceptionYields500()
     {
         await using var server = await TestServer.StartAsync((req, res) => throw new InvalidOperationException("boom"));
-        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 20);
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
         Assert.Contains("500 Internal Server Error", response);
     }
 
@@ -120,8 +118,7 @@ public class ServerTests
         });
 
         await server.RawAsync(
-            "GET /p?a=1&b=2 HTTP/1.1\r\nHost: a\r\nCookie: session=xyz\r\nConnection: close\r\n\r\n",
-            expectBytes: 20);
+            "GET /p?a=1&b=2 HTTP/1.1\r\nHost: a\r\nCookie: session=xyz\r\nConnection: close\r\n\r\n");
         Assert.Equal("1", value);
         Assert.Equal("xyz", cookie);
     }
@@ -136,7 +133,7 @@ public class ServerTests
         });
 
         string response = await server.RawAsync(
-            "HEAD / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", expectBytes: 40, timeoutMs: 1500);
+            "HEAD / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", timeoutMs: 1500);
         Assert.Contains("Content-Length: 4", response);
         Assert.DoesNotContain("abcd", response);
     }
