@@ -174,10 +174,11 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 同机交替 A/B（20000 请求 / 并发 100 / 5 轮，两套 AOT 产物都开默认日志）：
 `/api/health` NanoServer 53.1k vs NanoHttp 84.2k（**1.59x**）；其余路径 1.07x–1.20x。
 
-每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：空处理器 2,854 → **664 B**，
-1 头 + JSON 正文 3,278 → **664 B**，20 个头 8,813 → **1,888 B**（-77% ~ -80%）。
-同机 A/B 下 `/api/health` 吞吐 77.9k → 86.6k（+11%）。优化项与否决项见
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7 节。
+每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：空处理器 2,854 → **288 B**（-90%），
+1 头 + JSON 正文 3,278 → **288 B**，20 个头 8,813 → **1,512 B**。
+同机对照最新 .NET 10 Kestrel：吞吐已持平或略高（health 83–92k vs 68–72k，静态 44.4k vs 43.9k），
+每请求分配仍差 288 B（Kestrel 用惰性头值视图，其 `Headers[name]` 为 `StringValues`）。
+优化项与否决项见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7、8 节。
 
 ## 许可
 

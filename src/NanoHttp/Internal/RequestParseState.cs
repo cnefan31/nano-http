@@ -101,7 +101,7 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
             NanoBadRequestExceptionFactory.Throw(RequestRejectionReason.TooManyHeaders);
         }
 
-        string nameText = name.GetAsciiString();
+        string nameText = KnownHeaderNames.Get(name);
         string valueText = value.GetAsciiOrUTF8String();
 
         if (nameText.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))

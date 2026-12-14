@@ -1,3 +1,4 @@
+using System.Buffers;
 using NanoHttp.Http;
 
 namespace NanoHttp.Server.Http;
@@ -142,17 +143,24 @@ public static class FileTransfer
         return true;
     }
 
-    /// <summary>精确转发指定字节数。</summary>
+    /// <summary>精确转发指定字节数。缓冲区走 ArrayPool，避免每请求分配 8 KB。</summary>
     private static async Task CopyAsync(Stream source, Stream target, long count, CancellationToken ct)
     {
-        byte[] buffer = new byte[StreamBufferSize];
-        while (count > 0)
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+        try
         {
-            int want = (int)Math.Min(buffer.Length, count);
-            int read = await source.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
-            if (read <= 0) break;
-            await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-            count -= read;
+            while (count > 0)
+            {
+                int want = (int)Math.Min(buffer.Length, count);
+                int read = await source.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+                if (read <= 0) break;
+                await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                count -= read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -212,13 +220,20 @@ public static class FileTransfer
         try
         {
             await using var fs = new FileStream(savePath, FileMode.Create, FileAccess.Write, FileShare.None, StreamBufferSize, useAsync: true);
-            byte[] buffer = new byte[StreamBufferSize];
-            int read;
-            while ((read = await request.InputStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+            try
             {
-                await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                received += read;
-                onProgress?.Invoke(received, total);
+                int read;
+                while ((read = await request.InputStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    received += read;
+                    onProgress?.Invoke(received, total);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
             await fs.FlushAsync(ct).ConfigureAwait(false);
             return true;

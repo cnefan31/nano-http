@@ -16,15 +16,22 @@ internal static class PathDecoder
             return path.Length == target.Length ? target : path.GetAsciiStringOrFallback();
         }
 
-        byte[] buffer = new byte[path.Length + 1];
-        int length = DecodeInPlace(buffer, path);
-
-        if (!path.SequenceEqual(buffer.AsSpan(0, length)))
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(path.Length + 1);
+        try
         {
-            return Encoding.UTF8.GetString(buffer, 0, length);
-        }
+            int length = DecodeInPlace(buffer, path);
 
-        return buffer.AsSpan(0, length).GetAsciiStringOrFallback();
+            if (!path.SequenceEqual(buffer.AsSpan(0, length)))
+            {
+                return Encoding.UTF8.GetString(buffer, 0, length);
+            }
+
+            return buffer.AsSpan(0, length).GetAsciiStringOrFallback();
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static string GetAsciiStringOrFallback(this ReadOnlySpan<byte> bytes)

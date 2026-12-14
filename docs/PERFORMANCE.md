@@ -186,7 +186,73 @@ AOT 高出约 +9%（本轮；前几轮在 +10% ~ +20% 波动，与机器负载�
 | 静态文件 sendfile / 元数据缓存 | 见 `lite-server/docs/OPTIMIZATION.md`：缓存元数据引入 ETag 陈旧，已否决 |
 | 日志改异步批写 | 属使用方（ILogger provider）责任，库不应内建缓冲；README 已写明建议 |
 
-## 8. 复现脚本
+## 8. 优化清单（第三轮：对齐 Kestrel / .NET 10 的做法）
+
+这一轮先与**最新 .NET 10 的 Kestrel** 同机实测对照，再照它的做法改。
+
+### 与 Kestrel 对照（同机、同一台机器、都关访问日志）
+
+最小 Kestrel 服务（`WebApplication.CreateSlimBuilder` + `ListenLocalhost`，一个 JSON 端点）：
+
+| 路径 | Kestrel（.NET 10） | NanoHttp（本轮后） |
+|---|---:|---:|
+| `GET /api/health`（每轮 5000 / 并发 100） | 68–72k req/s | **83–92k req/s** |
+| `GET /tiny.txt`（每轮 3000 / 并发 50） | 43.9k | **44.4k** |
+| **每请求分配**（同法测） | **≈ 0 B** | **288 B** |
+
+吞吐已持平或反超，**分配还差 288 B**——这是本轮要追的东西。
+
+### 从 Kestrel 抄的三件事
+
+| # | 做法 | 依据 |
+|---|---|---|
+| 1 | `[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]` 挂到 per-request async 方法上 | Kestrel 在 `Http1ContentLengthMessageBody.ReadAsyncInternal` 等热路径上用同一个 builder（[dotnet/aspnetcore#34645](https://github.com/dotnet/aspnetcore/issues/34645)）。这是上一轮剩下的**最大单项**（async 状态机盒 ~260 B/req）。挂到 `ProcessRequestAsync` / `DispatchRequestAsync` / `WriteBodyAsync` / `WriteStringBodyAsync` / `EnsureResponseStartedAsync` / `CompleteResponseAsync` / `FlushHeadAsync` / `DrainBodyAsync` |
+| 2 | 已知头名驻留（`KnownHeaderNames`）：逐字节等于规范写法时返回驻留字面量 | Kestrel 用 `HeaderNames.*` 常量（`HttpRequestHeaders.Append` 不重新分配头名）。只匹配「字节完全等于规范名」，因此不改变客户端发来的大小写原样（`host` 仍是 `host`） |
+| 3 | 把 per-request 缓冲区全部换成 `ArrayPool<byte>.Shared` | 静态文件 8 KB 复制缓冲、上传 8 KB 写盘缓冲、Chunked 转发缓冲、请求体排空 4 KB、路径解码临时缓冲 |
+
+顺带把 `DateHeaderCache` 的字节缓存（上一轮）与新写法对齐，无新改动。
+
+### 分配逐轮下降
+
+| 场景 | 第一轮前 | 第一轮后 | 第二轮后 | 第三轮后 |
+|---|---:|---:|---:|---:|
+| 空处理器（204） | 2,854 B | — | 664 B | **288 B** |
+| 1 头 + JSON 正文 | 3,278 B | — | 664 B | **288 B** |
+| 20 个自定义头 | 8,813 B | — | 1,888 B | **1,512 B** |
+| **对比：Kestrel（同法测）** | — | — | — | **≈ 0 B** |
+
+剩下的 288 B 几乎全是 4 个头值的字符串（hey 默认发 Host / User-Agent / Content-Type / Accept-Encoding）——
+头值必须成为 `string` 才能暴露给处理器（`NanoRequest.Headers["User-Agent"]`），
+Kestrel 之所以能到 0 B，是因为它用 `StringValues` + 惰性解码，只在**被读到时**才分配字符串。
+若要再逼近 0，需要把头值改成惰性 UTF-8 视图（`HeaderValue` 类型）——这会改变公开 API
+（`Headers[name]` 返回类型），已评估后否决（代价大于收益，见下）。
+
+### 本轮吞吐（`./tools/bench.sh 5000 100 5`）
+
+| 路径 | 默认日志 | 关访问日志 |
+|---|---:|---:|
+| `GET /api/health` | 83,474 | 87,466 |
+| `GET /tiny.txt` | 18,371 | **46,754**（上轮 42,882） |
+| `GET /api/me`（JWT） | 20,693 | **82,505**（上轮 79,589） |
+| `GET /api/di` | 20,665 | **83,360**（上轮 81,355） |
+| `GET` 404 | 12,242 | 20,653 |
+| `health` 无 keepalive | 24,015 | 22,360 |
+
+延迟（5000 请求 / 并发 100）：P50 0.8 ms、P99 3.6 ms（上轮 P50 0.9 / P99 3.5）。
+
+同机 A/B（两个 AOT 产物交替）：health 86,948 → 86,204（**噪声内**）、static 18,093 → 18,151。
+即第三轮**吞吐基本持平，收益主要在分配（664 → 288 B，-57%）与静态文件/JWT 路径**。
+
+### 仍被否决的第四轮候选
+
+| 想法 | 否决理由 |
+|---|---|
+| 头值改惰性 UTF-8 视图（`HeaderValue` 结构）逼近 Kestrel 的 0 B | 要改公开 API（`Headers[name]` 返回 `string?`），破坏面大、调用方要改；值只有在被读时才有分配，当前 288 B/req 已相当于每百万请求 288 MB，属可接受 |
+| 把 `RequestParseState` 的 `Method`/`Target`/`Path` 也做成 `Span` 视图 | 同上：这些是公开属性；且 `Path` 的百分号解码本就产出新串 |
+| 端口复用 / `SO_REUSEPORT` 多 accept 循环 | 当前 100 并发下瓶颈在 TCP 建连（关 keepalive 仅 22k），加循环要多核调度，本机回环测不出收益 |
+| `socket.Send` 走 `sendfile`(macOS `sendfile(2)`) | .NET 无跨平台 sendfile API；`FileStream` 已走 `useAsync: true`。对齐 Kestrel 的做法即可（Kestrel 也走管道 copy 而非 sendfile） |
+
+## 9. 复现脚本
 
 | 脚本 | 用途 |
 |---|---|

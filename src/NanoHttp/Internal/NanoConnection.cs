@@ -3,6 +3,7 @@ using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
@@ -205,6 +206,9 @@ internal sealed class NanoConnection
 
     // ---------------- 请求处理 ----------------
 
+    // Kestrel 同款手法（dotnet/aspnetcore#34645）：池化 async 状态机盒，
+    // 省掉每次 await 挂起时 new 出来的状态机（实测 ~260 B/req，本轮最大单项）。
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> ProcessRequestAsync()
     {
         _hasStartLine = false;
@@ -348,6 +352,7 @@ internal sealed class NanoConnection
         return await DispatchRequestAsync().ConfigureAwait(false);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> DispatchRequestAsync()
     {
         _responseStarted = false;
@@ -465,13 +470,14 @@ internal sealed class NanoConnection
     }
 
     /// <summary>排空未消费的请求体。返回 false 表示残留过多，必须关闭连接。</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<bool> DrainBodyAsync()
     {
         if (_requestBody is null) return true;
         if (_requestBody.IsCompleted) return true;
 
         long drained = 0;
-        byte[] buffer = new byte[4096];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
         try
         {
             while (true)
@@ -485,6 +491,10 @@ internal sealed class NanoConnection
         catch (Exception ex) when (ex is IOException or OperationCanceledException or NanoBadRequestException)
         {
             return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -537,6 +547,7 @@ internal sealed class NanoConnection
     /// <summary>响应体写入流。首次访问时创建，写入即触发响应头写出。</summary>
     internal Stream ResponseBodyStream => _responseBodyStream ??= new ResponseBodyStream(this);
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteBodyAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
         if (data.IsEmpty) return;
@@ -579,6 +590,7 @@ internal sealed class NanoConnection
     /// 直接写出字符串正文：把 UTF-8 编进待写的响应头缓冲，与头合并成一次写。
     /// 早期实现先 <c>Encoding.UTF8.GetBytes</c> 出一个 byte[]（正文大小）再写，实测每请求多一次分配。
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteStringBodyAsync(string text, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(text)) return;
@@ -663,6 +675,7 @@ internal sealed class NanoConnection
         _responseBytesWritten += data.Length;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask EnsureResponseStartedAsync(CancellationToken ct)
     {
         if (_responseStarted) return;
@@ -765,6 +778,7 @@ internal sealed class NanoConnection
     }
 
     /// <summary>把头写出去（若还在缓冲里）。</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FlushHeadAsync(CancellationToken ct)
     {
         if (!_headPending) return;
@@ -782,6 +796,7 @@ internal sealed class NanoConnection
            || name.Equals("Date", StringComparison.OrdinalIgnoreCase)
            || name.Equals("Server", StringComparison.OrdinalIgnoreCase);
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask CompleteResponseAsync(CancellationToken ct)
     {
         await EnsureResponseStartedAsync(ct).ConfigureAwait(false);

@@ -44,9 +44,9 @@ public static class ChunkWriter
         ArgumentNullException.ThrowIfNull(source);
         if (bufferSize <= 0) bufferSize = 8192;
 
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(bufferSize);
         try
         {
-            byte[] buffer = new byte[bufferSize];
             int read;
             while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
@@ -57,6 +57,10 @@ public static class ChunkWriter
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
         {
             // 同上：传输中断不向上抛。
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 }
