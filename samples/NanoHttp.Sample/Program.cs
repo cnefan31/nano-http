@@ -138,6 +138,8 @@ public static class Program
 
         // WebSocketHub 挂在 server 上，注册为单例后容器与服务器共享同一实例
         services.AddSingleton<WebSocketHub>(server.WebSockets);
+        // 服务器自身也进容器：/api/logs/info 通过 RequireService<NanoWebServer>() 读 AccessLog 配置
+        services.AddSingleton(server);
         ServiceProvider provider = services.BuildServiceProvider();
 
         server.ServiceProvider = provider;   // 关键：交给服务器，之后每请求自动开作用域
