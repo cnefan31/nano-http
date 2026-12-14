@@ -8,11 +8,19 @@ namespace NanoHttp.Http;
 /// 与 <c>WebHeaderCollection</c> 对齐的一处：索引器读取同名多值时按 ", " 拼接返回；
 /// 需要逐条读取（如 Set-Cookie）用 <see cref="GetValues"/>。
 /// </para>
+/// <para>
+/// 存储策略：绝大多数头都是单值的，主存储是 <c>Dictionary&lt;string, string&gt;</c>，
+/// 只有真的出现同名多值时才建 <c>_multi</c>（早期实现每个头都分配一个 List，
+/// 实测 20 个头即多耗 ~600 B）。这样常见请求零额外分配。
+/// </para>
 /// </summary>
 public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, string>>
 {
-    private readonly Dictionary<string, List<string>> _map = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _map = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _order = new();
+
+    // 仅当某头名出现第二个值时创建：名字 → 全部值（首个在前）。
+    private Dictionary<string, List<string>>? _multi;
 
     /// <summary>头个数（同名多值合并计一条）。</summary>
     public int Count => _order.Count;
@@ -25,8 +33,11 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     {
         get
         {
-            if (!_map.TryGetValue(name, out List<string>? values)) return null;
-            return values.Count == 1 ? values[0] : string.Join(", ", values);
+            if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
+            {
+                return values.Count == 1 ? values[0] : string.Join(", ", values);
+            }
+            return _map.TryGetValue(name, out string? value) ? value : null;
         }
         set => Set(name, value ?? string.Empty);
     }
@@ -36,16 +47,15 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
 
-        if (!_map.TryGetValue(name, out List<string>? values))
+        if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
         {
-            values = new List<string>(1) { value };
-            _map[name] = values;
-            _order.Add(name);
+            values.Clear();
+            values.Add(value);
             return;
         }
 
-        values.Clear();
-        values.Add(value);
+        if (!_map.ContainsKey(name)) _order.Add(name);
+        _map[name] = value;
     }
 
     /// <summary>追加一个头值（同名多值）。</summary>
@@ -53,30 +63,46 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
 
-        if (!_map.TryGetValue(name, out List<string>? values))
+        if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
         {
-            values = new List<string>(1) { value };
-            _map[name] = values;
+            values.Add(value);
+            return;
+        }
+
+        if (!_map.TryGetValue(name, out string? first))
+        {
+            _map[name] = value;
             _order.Add(name);
             return;
         }
 
-        values.Add(value);
+        // 第二个值：升级为多值存储。
+        _multi ??= new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        _multi[name] = new List<string>(2) { first, value };
     }
 
     /// <summary>读取同名全部值。不存在时返回空数组。</summary>
     public string[] GetValues(string name)
-        => _map.TryGetValue(name, out List<string>? values) ? values.ToArray() : Array.Empty<string>();
+    {
+        if (_multi is not null && _multi.TryGetValue(name, out List<string>? values)) return values.ToArray();
+        return _map.TryGetValue(name, out string? single) ? new[] { single } : Array.Empty<string>();
+    }
 
     /// <summary>存在性判断。</summary>
-    public bool Contains(string name) => _map.ContainsKey(name);
+    public bool Contains(string name)
+        => (_multi is not null && _multi.ContainsKey(name)) || _map.ContainsKey(name);
 
     /// <summary>读取头值，不存在返回 false。</summary>
     public bool TryGetValue(string name, out string? value)
     {
-        if (_map.TryGetValue(name, out List<string>? values))
+        if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
         {
             value = values.Count == 1 ? values[0] : string.Join(", ", values);
+            return true;
+        }
+        if (_map.TryGetValue(name, out string? single))
+        {
+            value = single;
             return true;
         }
         value = null;
@@ -86,7 +112,9 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     /// <summary>删除同名全部值。</summary>
     public bool Remove(string name)
     {
-        if (!_map.Remove(name)) return false;
+        bool removed = _multi is not null && _multi.Remove(name);
+        removed |= _map.Remove(name);
+        if (!removed) return false;
         _order.Remove(name);
         return true;
     }
@@ -96,16 +124,91 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     {
         _map.Clear();
         _order.Clear();
+        _multi?.Clear();
     }
 
     /// <summary>按注册顺序枚举 (名, 值)；同名多值分条枚举。</summary>
     public IEnumerable<KeyValuePair<string, string>> EnumerateAll()
     {
+        foreach (KeyValuePair<string, string> pair in EnumerateAllCore()) yield return pair;
+    }
+
+    /// <summary>
+    /// 结构体枚举器版本：热路径（写响应头）用这个，避免 yield 迭代器的对象分配
+    /// （实测每次约 100 B/req）。同名多值分条枚举。
+    /// </summary>
+    public Enumerator GetEnumeratorFast() => new(this);
+
+    /// <summary>结构体枚举器：按注册顺序产出 (名, 值)，同名多值分条。</summary>
+    public struct Enumerator
+    {
+        private readonly NanoHeaderCollection _owner;
+        private int _index;
+        private int _multiIndex;
+        private string? _currentName;
+
+        internal Enumerator(NanoHeaderCollection owner)
+        {
+            _owner = owner;
+            _index = -1;
+            _multiIndex = 0;
+            _currentName = null;
+        }
+
+        public KeyValuePair<string, string> Current { get; private set; }
+
+        public Enumerator GetEnumerator() => this;
+
+        public void Dispose() { }
+
+        public bool MoveNext()
+        {
+            // 多值头还没吐完：继续吐下一个值。
+            if (_currentName is not null && _owner._multi is not null
+                && _owner._multi.TryGetValue(_currentName, out List<string>? values))
+            {
+                if (++_multiIndex < values.Count)
+                {
+                    Current = new KeyValuePair<string, string>(_currentName, values[_multiIndex]);
+                    return true;
+                }
+            }
+
+            _currentName = null;
+            while (++_index < _owner._order.Count)
+            {
+                string name = _owner._order[_index];
+                if (_owner._multi is not null && _owner._multi.TryGetValue(name, out List<string>? multi))
+                {
+                    _currentName = name;
+                    _multiIndex = 0;
+                    Current = new KeyValuePair<string, string>(name, multi[0]);
+                    return true;
+                }
+                if (_owner._map.TryGetValue(name, out string? single))
+                {
+                    Current = new KeyValuePair<string, string>(name, single);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private IEnumerable<KeyValuePair<string, string>> EnumerateAllCore()
+    {
         foreach (string name in _order)
         {
-            foreach (string value in _map[name])
+            if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
             {
-                yield return new KeyValuePair<string, string>(name, value);
+                foreach (string value in values)
+                {
+                    yield return new KeyValuePair<string, string>(name, value);
+                }
+            }
+            else if (_map.TryGetValue(name, out string? single))
+            {
+                yield return new KeyValuePair<string, string>(name, single);
             }
         }
     }

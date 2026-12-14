@@ -56,9 +56,24 @@ internal sealed class NanoConnection
     private Task? _readLoopTask;
     private Task? _outputPumpTask;
 
+    // 读超时：每连接复用同一个 CTS 与 Timer。
+    // 早期实现每个请求 new 一个 linked CTS 再 CancelAfter——实测每请求
+    // 128 B(CTS) + 116 B(TimerQueueTimer) + 48 B(Registration)，是全链路最大单项分配。
+    private readonly CancellationTokenSource _readCts = new();
+    private readonly Timer _readTimeoutTimer;
+
+    // 读超时截止时刻（TickCount64；long.MaxValue 表示未挂表）。
+    // 用来忽略「已撤销但仍被排入队列」的定时器回调：否则旧回调会取消下一请求的读。
+    private long _readDeadlineTicks = long.MaxValue;
+
     private NanoRequest? _request;
     private NanoResponse? _response;
     private RequestBody? _requestBody;
+
+    // keep-alive 连接内复用：每连接各一份，请求间 Reset。
+    // 注意：只在本次请求处理期间有效，缓存引用到下次请求会读到旧数据。
+    private NanoRequest? _reusableRequest;
+    private NanoResponse? _reusableResponse;
 
     private bool _hasStartLine;
     private bool _responseStarted;
@@ -71,7 +86,12 @@ internal sealed class NanoConnection
     private bool _requestKeepAlive = true;
     private bool _upgraded;
     private bool _continueSent;
+    private bool _headPending;
     private int _requestCount;
+    private bool _connectionClosed;
+
+    /// <summary>头与首段响应体合并发送的体量上限：超过就分开写，避免缓冲过大。</summary>
+    private const int HeadCoalesceLimit = 64 * 1024;
 
     public NanoConnection(Socket socket, Stream stream, NanoHttpServer server, NanoHttpOptions options, ILogger logger, DateHeaderCache dateCache, CancellationToken serverCt)
     {
@@ -85,6 +105,7 @@ internal sealed class NanoConnection
         _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
         _connectionCt = _connectionCts.Token;
         _handler = new NanoHttp1ParsingHandler(_parseState, _requestHeaders, _limits, validateHost: true);
+        _readTimeoutTimer = new Timer(static state => ((NanoConnection)state!).OnReadTimeout(), this, Timeout.Infinite, Timeout.Infinite);
 
         EndPoint? remote = null;
         try { remote = socket.RemoteEndPoint; } catch (SocketException) { }
@@ -141,7 +162,10 @@ internal sealed class NanoConnection
     /// <summary>外部请求关闭（优雅停机/超时）。</summary>
     public void Close()
     {
+        _connectionClosed = true;
+        Volatile.Write(ref _readDeadlineTicks, long.MaxValue);
         try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
+        try { _readCts.Cancel(); } catch (ObjectDisposedException) { }
         try { _socket.Shutdown(SocketShutdown.Both); } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         try { _socket.Close(); } catch (ObjectDisposedException) { }
     }
@@ -199,21 +223,26 @@ internal sealed class NanoConnection
         bool headDone = false;
         int remainingHeaderBytes = _limits.MaxRequestHeadersTotalSize + 2;
 
-        // 一个请求一个 CTS（而不是每次读一个），读超时用 CancelAfter 重挂。
-        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_connectionCt);
+        // 每连接复用一个 CTS：先复位，再按 deadline 挂 Timer。
+        if (!_readCts.TryReset()) { _readTimeoutTimer.Dispose(); return false; }
+        CancellationToken readToken = _readCts.Token;
 
         while (!headDone)
         {
-            TimeSpan wait = TimeSpan.FromMilliseconds(Math.Max(1, deadline - Environment.TickCount64));
+            long waitMs = Math.Max(1, deadline - Environment.TickCount64);
+            TimeSpan wait = TimeSpan.FromMilliseconds(waitMs);
             ReadResult result;
-            readCts.CancelAfter(wait);
+            Volatile.Write(ref _readDeadlineTicks, Environment.TickCount64 + waitMs);
+            _readTimeoutTimer.Change(wait, Timeout.InfiniteTimeSpan);
             try
             {
-                result = await _inputPipe.Reader.ReadAsync(readCts.Token).ConfigureAwait(false);
+                result = await _inputPipe.Reader.ReadAsync(readToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                if (_connectionCt.IsCancellationRequested) throw;
+                Volatile.Write(ref _readDeadlineTicks, long.MaxValue);
+                _readTimeoutTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                if (_connectionCt.IsCancellationRequested || _connectionClosed) throw;
                 if (!sawFirstByte && _requestCount > 0)
                 {
                     // keep-alive 空闲超时：静默关闭。
@@ -312,7 +341,8 @@ internal sealed class NanoConnection
         }
 
         // 请求头读完：撤掉读超时定时器，后续由请求体超时与连接取消负责。
-        readCts.CancelAfter(Timeout.Infinite);
+        Volatile.Write(ref _readDeadlineTicks, long.MaxValue);
+        _readTimeoutTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
 
         _requestCount++;
         return await DispatchRequestAsync().ConfigureAwait(false);
@@ -361,28 +391,25 @@ internal sealed class NanoConnection
 
         _requestBody = body;
 
-        var request = new NanoRequest(this)
-        {
-            Method = _parseState.Method,
-            Target = _parseState.Target,
-            Path = _parseState.Path,
-            QueryString = _parseState.QueryString,
-            HttpVersion = _parseState.Version,
-            Scheme = IsHttps ? "https" : "http",
-            Host = _parseState.Host,
-            RemoteEndPoint = RemoteEndPoint,
-            LocalEndPoint = LocalEndPoint,
-            RequestAborted = _connectionCt,
-            ContentLength64 = body is null ? 0 : body.ContentLength,
-            HasEntityBody = body is not null,
-            InputStream = body?.Stream ?? Stream.Null,
-        };
-        foreach (KeyValuePair<string, string> header in _requestHeaders.EnumerateAll())
-        {
-            request.Headers.Add(header.Key, header.Value);
-        }
+        NanoRequest request = _reusableRequest ??= new NanoRequest(this);
+        request.Reset();
+        request.Method = _parseState.Method;
+        request.Target = _parseState.Target;
+        request.Path = _parseState.Path;
+        request.QueryString = _parseState.QueryString;
+        request.HttpVersion = _parseState.Version;
+        request.Scheme = IsHttps ? "https" : "http";
+        request.Host = _parseState.Host;
+        request.RemoteEndPoint = RemoteEndPoint;
+        request.LocalEndPoint = LocalEndPoint;
+        request.RequestAborted = _connectionCt;
+        request.ContentLength64 = body is null ? 0 : body.ContentLength;
+        request.HasEntityBody = body is not null;
+        request.InputStream = body?.Stream ?? Stream.Null;
+        request.Headers = _requestHeaders;   // 共享，不复制
 
-        var response = new NanoResponse(this);
+        NanoResponse response = _reusableResponse ??= new NanoResponse(this);
+        response.Reset();
         _request = request;
         _response = response;
 
@@ -529,24 +556,110 @@ internal sealed class NanoConnection
             throw new InvalidOperationException("写入的字节数超过了 Content-Length。");
         }
 
+        if (_headPending && data.Length <= HeadCoalesceLimit)
+        {
+            AppendBytes(data.Span);
+            _headPending = false;
+            _responseBytesWritten += data.Length;
+            await _stream.WriteAsync(_headBuffer.WrittenMemory, ct).ConfigureAwait(false);
+            _headBuffer.Clear();
+            return;
+        }
+
+        if (_headPending)
+        {
+            await FlushHeadAsync(ct).ConfigureAwait(false);
+        }
+
         _responseBytesWritten += data.Length;
         await _stream.WriteAsync(data, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 直接写出字符串正文：把 UTF-8 编进待写的响应头缓冲，与头合并成一次写。
+    /// 早期实现先 <c>Encoding.UTF8.GetBytes</c> 出一个 byte[]（正文大小）再写，实测每请求多一次分配。
+    /// </summary>
+    internal async ValueTask WriteStringBodyAsync(string text, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+
+        await EnsureResponseStartedAsync(ct).ConfigureAwait(false);
+        if (_suppressBody) return;
+
+        if (_chunkedResponse)
+        {
+            int chunkBytes = Encoding.UTF8.GetByteCount(text);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(chunkBytes);
+            try
+            {
+                int written = Encoding.UTF8.GetBytes(text, rented);
+                await WriteChunkAsync(rented.AsMemory(0, written), ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+            return;
+        }
+
+        int byteCount = Encoding.UTF8.GetByteCount(text);
+        long? limit = _response?.ContentLength;
+        if (limit is long max2 && _responseBytesWritten + byteCount > max2)
+        {
+            throw new InvalidOperationException("写入的字节数超过了 Content-Length。");
+        }
+
+        if (_headPending && byteCount <= HeadCoalesceLimit)
+        {
+            int written = Encoding.UTF8.GetBytes(text, _headBuffer.GetSpan(byteCount));
+            _headBuffer.Advance(written);
+            _headPending = false;
+            _responseBytesWritten += written;
+            await _stream.WriteAsync(_headBuffer.WrittenMemory, ct).ConfigureAwait(false);
+            _headBuffer.Clear();
+            return;
+        }
+
+        if (_headPending) await FlushHeadAsync(ct).ConfigureAwait(false);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(byteCount);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(text, buffer);
+            _responseBytesWritten += written;
+            await _stream.WriteAsync(buffer.AsMemory(0, written), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     private async ValueTask WriteChunkAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
+        if (_headPending) await FlushHeadAsync(ct).ConfigureAwait(false);
+
         Span<byte> prefix = stackalloc byte[16];
         data.Length.TryFormat(prefix, out int written, "x");
         prefix[written++] = ByteCR;
         prefix[written++] = ByteLF;
 
-        byte[] buffer = new byte[written + data.Length + 2];
-        prefix[..written].CopyTo(buffer);
-        data.Span.CopyTo(buffer.AsSpan(written));
-        buffer[written + data.Length] = ByteCR;
-        buffer[written + data.Length + 1] = ByteLF;
+        int total = written + data.Length + 2;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            prefix[..written].CopyTo(buffer);
+            data.Span.CopyTo(buffer.AsSpan(written));
+            buffer[written + data.Length] = ByteCR;
+            buffer[written + data.Length + 1] = ByteLF;
 
-        await _stream.WriteAsync(buffer, ct).ConfigureAwait(false);
+            await _stream.WriteAsync(buffer.AsMemory(0, total), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
         _responseBytesWritten += data.Length;
     }
 
@@ -606,31 +719,61 @@ internal sealed class NanoConnection
         if (_closeDelimited) _closeAfterResponse = true;
 
         _headBuffer.Clear();
-        string versionText = _parseState.Version == HttpVersion.Http10 ? "HTTP/1.0" : "HTTP/1.1";
-        AppendAscii($"{versionText} {status} {ReasonPhrases.Get(status)}\r\n");
-        AppendAscii($"Date: {_dateCache.Get()}\r\n");
-        if (_limits.AddServerHeader) AppendAscii($"Server: {_limits.ServerHeader}\r\n");
+        AppendAscii(_parseState.Version == HttpVersion.Http10 ? "HTTP/1.0 " : "HTTP/1.1 ");
+        AppendInt(status);
+        AppendByte((byte)' ');
+        AppendAscii(ReasonPhrases.Get(status));
+        AppendCrlf();
+        AppendAscii("Date: ");
+        AppendBytes(_dateCache.GetBytes());
+        AppendCrlf();
+        if (_limits.AddServerHeader)
+        {
+            AppendAscii("Server: ");
+            AppendAscii(_limits.ServerHeader);
+            AppendCrlf();
+        }
 
-        foreach (KeyValuePair<string, string> header in response.Headers.EnumerateAll())
+        foreach (KeyValuePair<string, string> header in response.Headers.GetEnumeratorFast())
         {
             if (IsManagedHeader(header.Key)) continue;
-            AppendAscii($"{header.Key}: {header.Value}\r\n");
+            AppendAscii(header.Key);
+            AppendAscii(": ");
+            AppendAscii(header.Value);
+            AppendCrlf();
         }
 
         if (contentLengthText is not null)
         {
-            AppendAscii($"Content-Length: {contentLengthText}\r\n");
+            AppendAscii("Content-Length: ");
+            AppendAscii(contentLengthText);
+            AppendCrlf();
         }
         else if (_chunkedResponse)
         {
-            AppendAscii("Transfer-Encoding: chunked\r\n");
+            AppendAscii("Transfer-Encoding: chunked");
+            AppendCrlf();
         }
 
-        AppendAscii(_closeAfterResponse ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n");
+        AppendAscii(_closeAfterResponse ? "Connection: close" : "Connection: keep-alive");
+        AppendAscii("\r\n\r\n");
 
+        // 头先留在 _headBuffer 里不写：等首段响应体到达时合并成一次 write，
+        // 常见路径（处理器一次写完 body）就能从 2 次 write 减到 1 次。
         _responseStarted = true;
-        await _stream.WriteAsync(_headBuffer.WrittenMemory, ct).ConfigureAwait(false);
+        _headPending = true;
     }
+
+    /// <summary>把头写出去（若还在缓冲里）。</summary>
+    private async ValueTask FlushHeadAsync(CancellationToken ct)
+    {
+        if (!_headPending) return;
+        _headPending = false;
+        ReadOnlyMemory<byte> head = _headBuffer.WrittenMemory;
+        await _stream.WriteAsync(head, ct).ConfigureAwait(false);
+        _headBuffer.Clear();
+    }
+
 
     private static bool IsManagedHeader(string name)
         => name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
@@ -645,6 +788,8 @@ internal sealed class NanoConnection
         if (_responseCompleted) return;
         _responseCompleted = true;
 
+        await FlushHeadAsync(ct).ConfigureAwait(false);
+
         if (_chunkedResponse && !_suppressBody && !_closeDelimited)
         {
             await _stream.WriteAsync(ChunkTerminator, ct).ConfigureAwait(false);
@@ -656,6 +801,7 @@ internal sealed class NanoConnection
     internal async ValueTask AbortAsync()
     {
         _closeAfterResponse = true;
+        _headPending = false;
         try
         {
             if (_responseStarted && _chunkedResponse)
@@ -678,6 +824,39 @@ internal sealed class NanoConnection
         int written = Encoding.UTF8.GetBytes(text, span);
         _headBuffer.Advance(written);
     }
+
+    private void AppendByte(byte value)
+    {
+        _headBuffer.GetSpan(1)[0] = value;
+        _headBuffer.Advance(1);
+    }
+
+    /// <summary>把非负整数直接写成 ASCII 十进制（不产生字符串，不分配）。</summary>
+    private void AppendInt(int value)
+    {
+        if (value < 0) { AppendByte((byte)'-'); value = -value; }
+
+        Span<byte> digits = stackalloc byte[10];
+        int n = 0;
+        do
+        {
+            digits[n++] = (byte)('0' + value % 10);
+            value /= 10;
+        } while (value > 0);
+
+        Span<byte> span = _headBuffer.GetSpan(n);
+        for (int i = 0; i < n; i++) span[i] = digits[n - 1 - i];
+        _headBuffer.Advance(n);
+    }
+
+    private void AppendBytes(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty) return;
+        bytes.CopyTo(_headBuffer.GetSpan(bytes.Length));
+        _headBuffer.Advance(bytes.Length);
+    }
+
+    private void AppendCrlf() => AppendBytes("\r\n"u8);
 
     // ---------------- WebSocket 升级 ----------------
 
@@ -765,9 +944,21 @@ internal sealed class NanoConnection
 
     // ---------------- 清理 ----------------
 
+    private void OnReadTimeout()
+    {
+        // 已撤销（或已换成下一请求的挂表）的旧回调不得取消当前读：
+        // 只有确实到了当初挂表时算出的截止时刻才生效。
+        long deadline = Volatile.Read(ref _readDeadlineTicks);
+        if (deadline == long.MaxValue || Environment.TickCount64 < deadline) return;
+
+        try { _readCts.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
     private async Task CleanupAsync()
     {
+        _connectionClosed = true;
         try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
+        _readTimeoutTimer.Dispose();
 
         if (_requestBody is not null)
         {
@@ -794,6 +985,9 @@ internal sealed class NanoConnection
         try { _socket.Close(); } catch (ObjectDisposedException) { }
 
         _connectionCts.Dispose();
+        _readCts.Dispose();
+        _reusableRequest = null;
+        _reusableResponse = null;
         _server.UnregisterConnection(this);
     }
 }

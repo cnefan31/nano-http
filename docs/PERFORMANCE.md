@@ -117,10 +117,80 @@ AOT 高出约 +9%（本轮；前几轮在 +10% ~ +20% 波动，与机器负载�
   未做 sendfile。
 - **关 keepalive 后 ~20–22k**：瓶颈在 TCP 建连（每请求一次三次握手），与代码路径无关。
 
-## 7. 复现脚本
+## 7. 优化清单（第二轮：分配与响应写出）
+
+第一轮压测暴露的主要瓶颈是**访问日志**（同步写文件），已由使用方配置解决。
+本轮改的是库本身的两处低效，指标用 `tools/alloc-probe`（每请求分配的字节数）
+与本机 A/B 吞吐双向验证。
+
+### 每请求分配（`tools/alloc-probe`，Apple M1 Pro / NativeAOT）
+
+| 场景 | 优化前 | 优化后 | 降幅 |
+|---|---:|---:|---:|
+| 空处理器（204） | 2,854 B | **664 B** | -77% |
+| 1 头 + 固定 JSON 正文 | 3,278 B | **664 B** | -80% |
+| 20 个自定义头 | 8,813 B | **1,888 B** | -79% |
+
+### 改了什么
+
+| # | 改动 | 依据 |
+|---|---|---|
+| 1 | `NanoHeaderCollection` 主存储改 `Dictionary<string,string>`，只有真的同名多值才建 `_multi` 列表 | 原来每个头都 `new List<string>(1)`，20 个头 ~600 B |
+| 2 | `NanoRequest.Headers` 直接引用连接层的头集合，不再逐头复制 | 原来每请求 `foreach EnumerateAll -> Add` 复制一遍，20 个头 ~2 KB |
+| 3 | 读超时改成「每连接一个可复用 CTS + 一个 `Timer`」 | 原来每请求 `CreateLinkedTokenSource` + `CancelAfter`：128 B + 116 B + 48 B，是最大单项 |
+| 4 | 连接内复用 `NanoRequest`/`NanoResponse`（带 `Reset()`，与 Kestrel 复用 HttpProtocol 同思路） | 每请求两个对象 + 头集合 |
+| 5 | 响应头构建改为直接写 ASCII 字节（`AppendInt`/`AppendBytes`/`AppendCrlf`），不再逐头字符串插值 + `UTF8.GetBytes` | 每头一次插值字符串 |
+| 6 | 响应头与首段正文合并成一次 write（`_headPending` + `HeadCoalesceLimit` 64 KB） | 常见路径从 2 次 write 降到 1 次 |
+| 7 | `NanoResponse.WriteAsync(string)` 直接编进头缓冲，不再 `UTF8.GetBytes` 出 `byte[]` | 正文大小的 byte[] 每请求一次 |
+| 8 | chunked 写与字符串写改用 `ArrayPool<byte>.Shared` | 每 chunk 一次 `new byte[]` |
+| 9 | 写响应头用结构体枚举器 `GetEnumeratorFast()` 取代 `yield` 的 `EnumerateAll()` | 每次 ~100 B 的迭代器对象 |
+| 10 | `DateHeaderCache` 同时缓存 `Date` 头的文本与字节，装在一个不可变条目里换掉 | 原来每请求 `GetBytes` 一次 |
+
+### 同机 A/B（两个 AOT 产物，交替压测，5000 请求 / 并发 100 / 5 轮中位数）
+
+| 路径 | 优化前 | 优化后 | 变化 |
+|---|---:|---:|---:|
+| `GET /api/health`（默认开访问日志，命中排除清单） | 77,928 | **86,561** | **+11%** |
+| `GET /tiny.txt` | 19,107 | 19,396 | +1.5%（噪声内） |
+
+3 轮那一次为 74,724 → 87,850（+17.5%）。
+
+注意：**关访问日志时的各路径吞吐本轮没有明显变化**（health 86.6k、JWT 79.6k、DI 81.4k），
+因为这些路径的瓶颈是同步日志 IO 与 TCP 建连，不是分配；
+本轮收益主要体现在 **GC 压力下降（-77% ~ -80% 分配）**，在真实服务（有日志、有 GC 竞争）
+与更高连接数下才会体现为吞吐。
+
+### 两个必须在改造中守住的不变量（已补回归测试）
+
+复用了对象就必须防「状态串号」：
+
+- `KeepAliveReusesRequestObjectWithoutLeakingState`：第二个请求不能看到第一个请求的头。
+- `KeepAliveResponseObjectDoesNotLeakHeaders`：第二个响应不能带上第一个请求设过的响应头。
+- `MultipleSameNameRequestHeadersAreAllVisible`：多值头在 `_multi` 路径下仍全部可见。
+- `SlowHeaderTimesOutWith408`：复用 CTS + Timer 后请求头超时仍返回 408（不是 400，也不是挂死）。
+- `KeepAliveIdleTimeoutClosesSilently`：空闲超时仍静默关闭（读回 0 字节）。
+
+另外修掉一个竞态：`Timer.Change(Infinite)` 撤销后，已排入队列的旧回调仍可能运行并
+取消下一个请求的读；现在用 `_readDeadlineTicks` 记录挂表截止时刻，回调比对时间戳，
+过期则忽略。
+
+测试总数 28 → 33 全绿；`tools/security-test.sh` 25/25；`/api/protocol/selftest` 14/14；
+浏览器全量自测 48/48。
+
+### 未做（评估后否决）
+
+| 想法 | 否决理由 |
+|---|---|
+| 请求头名/值用 `ArrayPool<char>`/`string.Create` 做字符串驻留 | 头名会无限增长，需要缓存淘汰；且单个请求只出现一次，复用率低 |
+| 自写 `ValueTask` 状态机消除 `ProcessRequestAsync` 的 async 盒分配 | 剩余最大单项（~260 B/req），但改造需把整条解析循环拆成手写状态机，可读性代价远大于收益（AOT 下无 JIT 成本） |
+| 静态文件 sendfile / 元数据缓存 | 见 `lite-server/docs/OPTIMIZATION.md`：缓存元数据引入 ETag 陈旧，已否决 |
+| 日志改异步批写 | 属使用方（ILogger provider）责任，库不应内建缓冲；README 已写明建议 |
+
+## 8. 复现脚本
 
 | 脚本 | 用途 |
 |---|---|
 | `tools/bench.sh` | 本库分路径压测，多轮取中位数并打印 min~max |
 | `tools/bench-ab.sh` | 本库 JIT vs AOT 对照 |
 | `tools/bench-compare.sh` | 本库 vs NanoServer 同机交替 A/B（需两个 AOT 产物） |
+| `tools/alloc-probe/` | 每请求分配的字节数（GC 压力的直接指标） |

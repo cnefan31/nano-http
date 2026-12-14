@@ -110,6 +110,108 @@ public class ServerTests
     }
 
     [Fact]
+    public async Task KeepAliveReusesRequestObjectWithoutLeakingState()
+    {
+        var seen = new List<string>();
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            seen.Add($"{req.Method} {req.Path} c={req.Headers["X-C"] ?? "-"}");
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /a HTTP/1.1\r\nHost: a\r\nX-C: one\r\n\r\n" +
+            "GET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        Assert.Equal(2, seen.Count);
+        Assert.Equal("GET /a c=one", seen[0]);
+        // 第二个请求没有 X-C：复用对象时不得残留上一请求的头。
+        Assert.Equal("GET /b c=-", seen[1]);
+    }
+
+    [Fact]
+    public async Task KeepAliveResponseObjectDoesNotLeakHeaders()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            if (req.Path == "/a") res.Headers["X-Only-A"] = "1";
+            return res.WriteAsync("ok");
+        });
+
+        string response = await server.RawAsync(
+            "GET /a HTTP/1.1\r\nHost: a\r\n\r\n" +
+            "GET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        // 第二个响应不应带上第一个请求设过的头。
+        int first = response.IndexOf("HTTP/1.1 200", StringComparison.Ordinal);
+        int second = response.IndexOf("HTTP/1.1 200", first + 1, StringComparison.Ordinal);
+        Assert.True(second > 0, "应有两个响应");
+        Assert.DoesNotContain("X-Only-A", response[second..]);
+    }
+
+    [Fact]
+    public async Task MultipleSameNameRequestHeadersAreAllVisible()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+            res.WriteAsync(string.Join("|", req.Headers.GetValues("X-M"))));
+
+        string response = await server.RawAsync(
+            "GET /x HTTP/1.1\r\nHost: a\r\nX-M: a\r\nX-M: b\r\nConnection: close\r\n\r\n");
+        Assert.Contains("a|b", response);
+    }
+
+    [Fact]
+    public async Task SlowHeaderTimesOutWith408()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.Limits.RequestHeadersTimeout = TimeSpan.FromMilliseconds(300));
+
+        // 半截请求头后停住：应收到 408（RequestHeadersTimeout），而不是挂死。
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes("GET /x HTTP/1.1\r\nHost: a\r\n"));
+
+        using var cts = new CancellationTokenSource(5000);
+        byte[] buffer = new byte[1024];
+        int read = await stream.ReadAsync(buffer, cts.Token);
+        string text = System.Text.Encoding.ASCII.GetString(buffer, 0, read);
+        Assert.Contains("408", text);
+    }
+
+    [Fact]
+    public async Task KeepAliveIdleTimeoutClosesSilently()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.Limits.KeepAliveTimeout = TimeSpan.FromMilliseconds(300));
+
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+        byte[] req = System.Text.Encoding.ASCII.GetBytes("GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
+        await stream.WriteAsync(req);
+
+        byte[] buffer = new byte[1024];
+        int firstRead = await stream.ReadAsync(buffer);
+        Assert.True(firstRead > 0);
+
+        // 第一次请求完成后什么都不发：空闲超过 KeepAliveTimeout 应静默关闭（读到 0 字节）。
+        using var cts = new CancellationTokenSource(5000);
+        int read = await stream.ReadAsync(buffer, cts.Token);
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
     public async Task MissingHostIsRejected()
     {
         await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));

@@ -59,6 +59,15 @@ public sealed class NanoResponse
 
     internal void MarkCompleted() => IsCompleted = true;
 
+    /// <summary>复位以便同一条 keep-alive 连接复用本对象（与 Kestrel 复用 HttpProtocol 同思路）。</summary>
+    internal void Reset()
+    {
+        StatusCode = 200;
+        Headers.Clear();
+        ContentLength = null;
+        IsCompleted = false;
+    }
+
     /// <summary>写出文本响应并结束。状态码默认使用当前 <see cref="StatusCode"/>。</summary>
     public Task WriteAsync(
         string content,
@@ -69,8 +78,9 @@ public sealed class NanoResponse
         if (statusCode is int s) StatusCode = s;
         Headers["Content-Type"] = contentType ?? Http.ContentTypes.Plain;
 
-        byte[] bytes = Encoding.UTF8.GetBytes(content ?? string.Empty);
-        return WriteBytesCoreAsync(bytes, ct);
+        string text = content ?? string.Empty;
+        ContentLength = Encoding.UTF8.GetByteCount(text);
+        return WriteStringCoreAsync(text, ct);
     }
 
     /// <summary>写出 JSON 响应并结束。调用方负责序列化。</summary>
@@ -92,12 +102,11 @@ public sealed class NanoResponse
     /// <summary>添加或覆盖响应头。</summary>
     public void SetHeader(string name, string value) => Headers[name] = value;
 
-    private async Task WriteBytesCoreAsync(byte[] bytes, CancellationToken ct)
+    private async Task WriteStringCoreAsync(string text, CancellationToken ct)
     {
-        ContentLength = bytes.Length;
-        if (bytes.Length > 0)
+        if (text.Length > 0)
         {
-            await Body.WriteAsync(bytes, ct).ConfigureAwait(false);
+            await _connection.WriteStringBodyAsync(text, ct).ConfigureAwait(false);
         }
         await CompleteAsync(ct).ConfigureAwait(false);
     }

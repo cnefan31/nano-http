@@ -36,6 +36,7 @@ nanohttp/
 ├─ tools/bench.sh            分路径压测（多轮中位数）
 ├─ tools/bench-ab.sh         JIT vs NativeAOT 对照
 ├─ tools/bench-compare.sh    与 NanoServer 同机交替 A/B 压测
+├─ tools/alloc-probe/        每请求分配字节数测量
 ├─ docs/API.md               API 手册（含与 NanoServer 差异表）
 └─ docs/PUBLISHING.md        NuGet 受信任发布（OIDC）配置与发布流程
 ```
@@ -172,6 +173,11 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 
 同机交替 A/B（20000 请求 / 并发 100 / 5 轮，两套 AOT 产物都开默认日志）：
 `/api/health` NanoServer 53.1k vs NanoHttp 84.2k（**1.59x**）；其余路径 1.07x–1.20x。
+
+每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：空处理器 2,854 → **664 B**，
+1 头 + JSON 正文 3,278 → **664 B**，20 个头 8,813 → **1,888 B**（-77% ~ -80%）。
+同机 A/B 下 `/api/health` 吞吐 77.9k → 86.6k（+11%）。优化项与否决项见
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7 节。
 
 ## 许可
 

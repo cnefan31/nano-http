@@ -34,8 +34,17 @@ public sealed class NanoRequest
     /// <summary>HTTP 协议版本。</summary>
     public HttpVersion HttpVersion { get; internal set; } = HttpVersion.Http11;
 
-    /// <summary>请求头集合（名字大小写不敏感）。</summary>
-    public NanoHeaderCollection Headers { get; } = new();
+    /// <summary>
+    /// 请求头集合（名字大小写不敏感）。
+    /// <para>直接引用连接层的解析结果，不复制：早期实现每请求枚举复制一遍，
+    /// 实测 20 个头即多花 ~2 KB。请求对象只在本次处理期间有效，不可跨请求缓存。</para>
+    /// </summary>
+    public NanoHeaderCollection Headers
+    {
+        get => _headers ??= new NanoHeaderCollection();
+        internal set => _headers = value;
+    }
+    private NanoHeaderCollection? _headers;
 
     /// <summary>请求体流。无请求体时为空流。读取到 Content-Length/chunked 边界即结束。</summary>
     public Stream InputStream { get; internal set; } = Stream.Null;
@@ -151,4 +160,27 @@ public sealed class NanoRequest
     /// 返回 false 表示残留过多、连接应被关闭。
     /// </summary>
     internal ValueTask<bool> DrainBodyAsync() => _connection.DrainBodyAsync();
+
+    /// <summary>
+    /// 复位以便同一条 keep-alive 连接复用本对象（与 Kestrel 复用 HttpProtocol 同思路）。
+    /// 因此 <see cref="NanoRequest"/> 只在本次请求处理期间有效，不可缓存到下次请求。
+    /// </summary>
+    internal void Reset()
+    {
+        Method = "GET";
+        Target = "/";
+        Path = "/";
+        QueryString = string.Empty;
+        Scheme = "http";
+        Host = string.Empty;
+        HttpVersion = HttpVersion.Http11;
+        ContentLength64 = -1;
+        HasEntityBody = false;
+        InputStream = Stream.Null;
+        RemoteEndPoint = null;
+        LocalEndPoint = null;
+        RequestAborted = default;
+        _query = null;
+        _cookies = null;
+    }
 }
