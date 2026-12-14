@@ -289,7 +289,86 @@ Kestrel 之所以能到 0 B，是因为它用 `StringValues` + 惰性解码，�
 | 端口复用 / `SO_REUSEPORT` 多 accept 循环 | 当前 100 并发下瓶颈在 TCP 建连（关 keepalive 仅 22k），加循环要多核调度，本机回环测不出收益 |
 | `socket.Send` 走 `sendfile`(macOS `sendfile(2)`) | .NET 无跨平台 sendfile API；`FileStream` 已走 `useAsync: true`。对齐 Kestrel 的做法即可（Kestrel 也走管道 copy 而非 sendfile） |
 
-## 9. 复现脚本
+## 9. 优化清单（第四轮：同值复用与监听 socket 钩子）
+
+第三轮后与 Kestrel 的差距只剩「每请求分配 288 B vs 0 B」。这一轮读 Kestrel v10 源码
+（`HttpHeaders.Generated.cs`、`Http1Connection.cs`、`SocketTransportOptions.cs`）后确认：
+**它做到 0 B 靠的不是惰性视图，而是「同连接内复用上一请求的同值字符串」**。据此改了两处。
+
+### ① 头值复用（Kestrel `ReuseHeaderValues` 同思路）
+
+依据：`HttpHeaders.Generated.cs` 里 Kestrel 的 `Append` 对已知头名有一个 8 字节比较的 switch，
+命中后如果上一请求同名头值字节完全相同（`BytesOrdinalEqualsStringAndAscii`）就直接复用上一个 string。
+
+我的实现：
+- `KnownHeaderNames` 增加槽位表（约 26 个高频头名，`Names[]` + `TryGetSlot`），与 Kestrel 的
+  `HeaderNames` 常量表同思路：**头名驻留（第三轮已有）+ 槽位号**。
+- `NanoHttp1ParsingHandler` 持有连接级的 `string?[] _previousHeaderValues`（定长，不无限增长）。
+  头值字节与上一请求同名头值完全相同（且为纯 ASCII）时复用那个 string；否则新建并记下。
+- 只对槽位表内的头生效（未知头每请求都会变，Kestrel 也一样走 `Unknown` 字典每请求清空）。
+
+### ② target/path 复用（Kestrel `_parsedRawTarget` 同思路）
+
+依据：`Http1Connection.cs` 的 `OnOriginFormTarget` 在字节相同（`previousValue.Length == target.Length`
+且 `BytesOrdinalEqualsStringAndAscii`）时复用上一请求的 `RawTarget/Path/QueryString` 三个字符串。
+
+我的实现：`RequestParseState` 记录 `PreviousTarget/PreviousTargetPath/PreviousTargetQuery/PreviousTargetEncoded`；
+字节相同**且** `targetPath.IsEncoded` 一致时整体复用，否则重算并记录。
+（编码标志必须比较：`/a%41b` 与 `/aAb` 字节相同但解码结果一样、编码标志不同，仍以标志为准避免歧义。）
+
+### ③ 监听 socket 钩子（Kestrel `CreateBoundListenSocket` 同款）
+
+先实测了「端口复用」这两个词背后的两种实现，都没有落地价值：
+
+| 手段 | 实测结果 |
+|---|---|
+| `SO_REUSEPORT` 双 socket 同绑（macOS 实测 `SetRawSocketOption(0xffff, 0x200, 1)` 可绑） | 连接**全部**落到最后绑定的那个 socket（A=0 B=200，重复 3 次一致）——macOS 不做四元组散列分发，拿不到负载均摊 |
+| 同一 socket 上并行多个 accept 循环（1 / 2 / 4 个） | 短连接吞吐 25,665 / 24,093 / 24,611 req/s，多循环无收益（瓶颈在 TCP 建连与线程池，不在 accept） |
+
+Kestrel 自身也没有 SO_REUSEPORT：`SocketConnectionListener` 只做 `Listen(_options.Backlog)` +
+单 accept 循环（其 `ConnectionDispatcher` 里仍写着 `// REVIEW: Multiple accept loops in parallel?`），
+只暴露 `SocketTransportOptions.CreateBoundListenSocket` 供使用方自建监听 socket。
+
+因此**按 Kestrel 的做法**：不内建 SO_REUSEPORT 策略，只提供等效钩子与 Backlog 选项：
+
+```csharp
+var server = new NanoHttpServer(new NanoHttpOptions
+{
+    Backlog = 512,                                     // 对齐 Kestrel SocketTransportOptions.Backlog 默认值
+    CreateBoundListenSocket = ep =>                    // 对齐 Kestrel 同名钩子；返回 null 回退默认
+    {
+        var s = new Socket(ep.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        s.SetRawSocketOption(0xffff, 0x200, BitConverter.GetBytes(1));  // macOS 的 SO_REUSEPORT
+        s.Bind(ep);
+        return s;
+    },
+});
+```
+
+默认实现（`CreateDefaultListenSocket`）与 Kestrel 的 `CreateDefaultBoundListenSocket` 对齐：
+设 NoDelay、`IPv6Any` 开 DualMode、`Bind`（由钩子负责）后由服务器 `Listen(Backlog)`。
+
+### 第四轮结果
+
+每请求分配（`tools/alloc-probe`，同机同法）：
+
+| 场景 | 第三轮后 | 第四轮后 |
+|---|---:|---:|
+| 仅 `Host`（0 额外头） | 288 B | **1 B** |
+| 4 个额外头（同值重复请求） | 288 B | **256 B** |
+| 20 个额外头（同值） | 1,512 B | **1,281 B** |
+| 4 个头 + 每请求变化 User-Agent | — | 337 B（不复用，验证判定未误命中） |
+
+吞吐（`./tools/bench.sh 5000 100 5`，关访问日志）：health 93,678、static 51,801、
+JWT 90,887、DI 88,448、404 25,080、无 keepalive 25,615 req/s。
+同机 A/B（第三轮产物 vs 第四轮产物，交替 5 轮）：health 88,394 → 85,185、static 19,781 → 20,426
+——**吞吐在噪声内**（本轮价值同上一轮一样在分配，不在吞吐）。
+
+回归：测试 33 → **39 项全绿**（新增 6 项：监听 socket 钩子被真正使用、钩子返回 null 回退默认、
+同连接同名头值复用（`Assert.Same`）、不同头值不复用、同 target 复用、`/a%41b` 与 `/aAb`
+编码标志不同不得复用）；security-test 25/25；协议自测 14/14；浏览器自测 48/48。
+
+## 10. 复现脚本
 
 | 脚本 | 用途 |
 |---|---|

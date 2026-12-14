@@ -185,11 +185,11 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 （上表为双方都关访问日志；都开默认日志时为 health 1.89x、static 1.09x、JWT 1.23x、DI 1.22x。）
 优化前同口径为 health 1.59x。
 
-每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：空处理器 2,854 → **288 B**（-90%），
-1 头 + JSON 正文 3,278 → **288 B**，20 个头 8,813 → **1,512 B**。
+每请求分配（GC 压力的直接指标，`tools/alloc-probe`）：仅 Host 头 2,854 → **1 B**，
+4 个头 + JSON 正文 3,278 → **256 B**，20 个头 8,813 → **1,281 B**（累计 -99% ~ -92%）。
 同机对照最新 .NET 10 Kestrel：吞吐已持平或略高（health 83–92k vs 68–72k，静态 44.4k vs 43.9k），
 每请求分配仍差 288 B（Kestrel 用惰性头值视图，其 `Headers[name]` 为 `StringValues`）。
-优化项与否决项见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7、8 节。
+优化项与否决项见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7、8、9 节。
 
 ## 许可
 

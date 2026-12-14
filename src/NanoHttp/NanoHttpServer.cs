@@ -83,21 +83,33 @@ public sealed class NanoHttpServer : IAsyncDisposable
         var listenOptions = new NanoListenOptions();
         configure?.Invoke(listenOptions);
 
-        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        var endPoint = new IPEndPoint(address, port);
+
+        // 监听 socket 走可替换工厂（对齐 Kestrel 的 CreateBoundListenSocket）：返回 null 回退默认。
+        Socket? custom = _options.CreateBoundListenSocket?.Invoke(endPoint);
+        Socket socket = custom ?? CreateDefaultListenSocket(endPoint);
+
+        socket.Listen(_options.Backlog);
+
+        _listeners.Add(new Listener(socket, (IPEndPoint)socket.LocalEndPoint!, listenOptions));
+        return this;
+    }
+
+    /// <summary>默认的监听 socket：设 NoDelay、IPv6Any 开双栈，并完成 Bind（Kestrel 同款默认实现）。</summary>
+    private Socket CreateDefaultListenSocket(IPEndPoint endPoint)
+    {
+        var socket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         if (_options.NoDelay)
         {
             socket.NoDelay = true;
         }
-        if (address.AddressFamily == AddressFamily.InterNetworkV6 && address.Equals(IPAddress.IPv6Any))
+        if (endPoint.AddressFamily == AddressFamily.InterNetworkV6 && endPoint.Address.Equals(IPAddress.IPv6Any))
         {
             socket.DualMode = true;
         }
 
-        socket.Bind(new IPEndPoint(address, port));
-        socket.Listen(512);
-
-        _listeners.Add(new Listener(socket, (IPEndPoint)socket.LocalEndPoint!, listenOptions));
-        return this;
+        socket.Bind(endPoint);
+        return socket;
     }
 
     /// <summary>监听 127.0.0.1 指定端口（默认 8090）。</summary>

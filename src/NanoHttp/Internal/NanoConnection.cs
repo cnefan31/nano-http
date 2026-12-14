@@ -49,6 +49,7 @@ internal sealed class NanoConnection
 
     private readonly HttpParser<NanoHttp1ParsingHandler> _parser = new();
     private readonly RequestParseState _parseState = new();
+    private readonly string?[] _previousHeaderValues = new string?[KnownHeaderNames.Names.Length];
     private readonly NanoHeaderCollection _requestHeaders = new();
     private readonly NanoHttp1ParsingHandler _handler;
     private readonly ArrayBufferWriter<byte> _headBuffer = new(1024);
@@ -105,7 +106,7 @@ internal sealed class NanoConnection
         _dateCache = dateCache;
         _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
         _connectionCt = _connectionCts.Token;
-        _handler = new NanoHttp1ParsingHandler(_parseState, _requestHeaders, _limits, validateHost: true);
+        _handler = new NanoHttp1ParsingHandler(_parseState, _requestHeaders, _limits, validateHost: true, _previousHeaderValues);
         _readTimeoutTimer = new Timer(static state => ((NanoConnection)state!).OnReadTimeout(), this, Timeout.Infinite, Timeout.Infinite);
 
         EndPoint? remote = null;

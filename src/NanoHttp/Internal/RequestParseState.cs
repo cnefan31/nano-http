@@ -22,6 +22,14 @@ internal sealed class RequestParseState
     public int HeaderCount;
     public bool ExpectContinue;
 
+    // 「上一请求的 target 字符串」缓存（与 Kestrel 的 _parsedRawTarget/_parsedPath/_parsedQueryString 同思路）：
+    // 同一条 keep-alive 连接上连续发同一个 target（如压测的 /api/health）时直接复用上一请求的
+    // 三个字符串，省掉 3 次分配；只有字节完全相同且编码标志一致才复用。
+    public string? PreviousTarget;
+    public string? PreviousTargetPath;
+    public string? PreviousTargetQuery;
+    public bool PreviousTargetEncoded;
+
     public void Reset()
     {
         MethodKind = HttpMethod.Get;
@@ -54,16 +62,36 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
     private readonly NanoHttpLimits _limits;
     private readonly bool _validateHost;
 
+    // 连接级「上一请求的同名头值」缓存：与 Kestrel 的 ReuseHeaderValues 同思路。
+    // 同一条 keep-alive 连接上，同一个头（如 User-Agent、Accept-Encoding）的值通常每个请求
+    // 都一样；字节完全相同时直接复用上一请求的 string，省掉一次分配。
+    // 只在「字节 -> ASCII 字符串」是恒等映射时才复用（非 ASCII 一律不复用）。
+    private readonly string?[]? _previousValues;
+
     public NanoHttp1ParsingHandler(
         RequestParseState state,
         Http.NanoHeaderCollection headers,
         NanoHttpLimits limits,
-        bool validateHost)
+        bool validateHost,
+        string?[]? previousValues = null)
     {
         _state = state;
         _headers = headers;
         _limits = limits;
         _validateHost = validateHost;
+        _previousValues = previousValues;
+    }
+
+    /// <summary>字节是否与字符串完全一致（仅 ASCII；非 ASCII 恒返回 false，因此不会误复用）。</summary>
+    private static bool BytesEqualAsciiString(ReadOnlySpan<byte> bytes, string text)
+    {
+        if (bytes.Length != text.Length) return false;
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            char c = text[i];
+            if (c > 0x7f || (byte)c != bytes[i]) return false;
+        }
+        return true;
     }
 
     public void OnStartLine(HttpVersionAndMethod versionAndMethod, TargetOffsetPathLength targetPath, Span<byte> startLine)
@@ -86,11 +114,35 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
         };
 
         ReadOnlySpan<byte> target = startLine[targetPath.Offset..];
-        _state.Target = target.GetAsciiString();
-
         ReadOnlySpan<byte> pathBytes = target[..targetPath.Length];
-        _state.Path = PathDecoder.Decode(pathBytes, targetPath.IsEncoded, _state.Target);
-        _state.QueryString = targetPath.Length >= target.Length ? string.Empty : target[targetPath.Length..].GetAsciiString();
+
+        // 复用判定：字节与上一次完全相同，且「是否含百分号编码」的标志也相同。
+        // 只要 target 相同，三段的切分也就相同（targetPath.Length 一致），可整体复用。
+        if (_state.PreviousTarget is string previous
+            && previous.Length == target.Length
+            && _state.PreviousTargetEncoded == targetPath.IsEncoded
+            && BytesEqualAsciiString(target, previous))
+        {
+            _state.Target = previous;
+            _state.Path = _state.PreviousTargetPath!;
+            _state.QueryString = _state.PreviousTargetQuery!;
+            return;
+        }
+
+        string targetText = target.GetAsciiString();
+        string pathText = PathDecoder.Decode(pathBytes, targetPath.IsEncoded, targetText);
+        string queryText = targetPath.Length >= target.Length
+            ? string.Empty
+            : target[targetPath.Length..].GetAsciiString();
+
+        _state.Target = targetText;
+        _state.Path = pathText;
+        _state.QueryString = queryText;
+
+        _state.PreviousTarget = targetText;
+        _state.PreviousTargetPath = pathText;
+        _state.PreviousTargetQuery = queryText;
+        _state.PreviousTargetEncoded = targetPath.IsEncoded;
     }
 
     public void OnHeader(ReadOnlySpan<byte> name, ReadOnlySpan<byte> value)
@@ -101,8 +153,21 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
             NanoBadRequestExceptionFactory.Throw(RequestRejectionReason.TooManyHeaders);
         }
 
-        string nameText = KnownHeaderNames.Get(name);
-        string valueText = value.GetAsciiOrUTF8String();
+        int slot = _previousValues is null ? -1 : KnownHeaderNames.TryGetSlot(name);
+        string nameText = slot >= 0 ? KnownHeaderNames.Names[slot] : KnownHeaderNames.Get(name);
+
+        string valueText;
+        if (slot >= 0 && _previousValues![slot] is string previous
+            && BytesEqualAsciiString(value, previous))
+        {
+            // 与上一请求的同名头字节完全一致：复用那个字符串，不重新分配。
+            valueText = previous;
+        }
+        else
+        {
+            valueText = value.GetAsciiOrUTF8String();
+            if (slot >= 0) _previousValues![slot] = valueText;
+        }
 
         if (nameText.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
         {

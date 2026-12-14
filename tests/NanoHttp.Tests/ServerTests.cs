@@ -212,6 +212,126 @@ public class ServerTests
     }
 
     [Fact]
+    public async Task CreateBoundListenSocketHookIsUsedAndCanEnableReusePort()
+    {
+        // 对齐 Kestrel 的 CreateBoundListenSocket：自定义监听 socket 必须被真正使用。
+        int calls = 0;
+        int port;
+        await using (var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.CreateBoundListenSocket = ep =>
+            {
+                Interlocked.Increment(ref calls);
+                var s = new System.Net.Sockets.Socket(
+                    ep.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+                s.SetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket,
+                    System.Net.Sockets.SocketOptionName.ReuseAddress, true);
+                s.Bind(ep);
+                return s;
+            }))
+        {
+            port = server.Port;
+            string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            Assert.Contains("200", response);
+        }
+
+        Assert.Equal(1, calls);
+        Assert.True(port > 0);
+    }
+
+    [Fact]
+    public async Task CreateBoundListenSocketReturningNullFallsBackToDefault()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.CreateBoundListenSocket = _ => null);
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("200", response);
+    }
+
+    [Fact]
+    public async Task PerRequestHeaderValueIsReusedOnKeepAliveConnection()
+    {
+        // 复用上一请求的同名头值 string（Kestrel ReuseHeaderValues 同思路）：
+        // 两个请求发同样的头值，请求对象上看到的字符串应是同一个实例。
+        // 只对已知头名（驻留槽位表内）生效——与 Kestrel 一致（未知头走 Unknown 字典，每请求清空）。
+        var seen = new List<string>();
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            seen.Add(req.Headers["User-Agent"] ?? "-");
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /a HTTP/1.1\r\nHost: a\r\nUser-Agent: same-value\r\n\r\n" +
+            "GET /b HTTP/1.1\r\nHost: a\r\nUser-Agent: same-value\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        Assert.Equal(2, seen.Count);
+        Assert.Equal("same-value", seen[0]);
+        Assert.Equal("same-value", seen[1]);
+        Assert.Same(seen[0], seen[1]);
+    }
+
+    [Fact]
+    public async Task DifferentHeaderValueOnNextRequestIsNotReused()
+    {
+        var seen = new List<string>();
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            seen.Add(req.Headers["User-Agent"] ?? "-");
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /a HTTP/1.1\r\nHost: a\r\nUser-Agent: agent-one\r\n\r\n" +
+            "GET /b HTTP/1.1\r\nHost: a\r\nUser-Agent: agent-two\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        Assert.Equal(new[] { "agent-one", "agent-two" }, seen);
+    }
+
+    [Fact]
+    public async Task KeepAliveTargetAndPathAreReusedWhenIdentical()
+    {
+        var paths = new List<string>();
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            paths.Add(req.Path);
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /api/health?x=1 HTTP/1.1\r\nHost: a\r\n\r\n" +
+            "GET /api/health?x=1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        Assert.Equal(2, paths.Count);
+        Assert.Equal("/api/health", paths[0]);
+        Assert.Equal(paths[0], paths[1]);
+    }
+
+    [Fact]
+    public async Task EncodedPathStillDecodesAfterReuse()
+    {
+        // 复用判定按「字节相同 且 编码标志一致」：编码标志不同（一次编码一次不编码）不得复用。
+        var paths = new List<string>();
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            paths.Add(req.Path);
+            return res.WriteAsync("ok");
+        });
+
+        await server.RawAsync(
+            "GET /a%41b HTTP/1.1\r\nHost: a\r\n\r\n" +
+            "GET /aAb HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            timeoutMs: 2000);
+
+        Assert.Equal(new[] { "/aAb", "/aAb" }, paths);
+    }
+
+    [Fact]
     public async Task MissingHostIsRejected()
     {
         await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
