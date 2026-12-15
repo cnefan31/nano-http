@@ -61,12 +61,12 @@
 | 版本 | 问题 | 说明 |
 |---|---|---|
 | 1.1.0 | 响应头 `Connection` 与请求不一致 | 客户端发 `Connection: close` 时回 `keep-alive`，连接复用错位 |
-| 1.1.1 | 响应 Content-Length 少写 → 响应走私原语 | 声明 N 写 <N，连接仍 keep-alive；现废弃连接并抛异常 |
-| 1.1.1 | chunked 请求体无上限（DoS） | `MaxRequestBodySize` 仅对声明 CL 生效；现 CL 与 chunked 统一执行 |
-| 1.1.1 | 未读大请求体导致连接永久挂死 | `DisposeAsync` 先 await 泵，泵阻塞在 FlushAsync；现先断读端并检查 FlushResult |
-| 1.1.1 | 响应头 CRLF 注入 | 头名/头值此前无校验；现在 `NanoHeaderCollection` 设置时拒绝 CR/LF/NUL 与非法头名字符 |
-| 1.1.1 | WebSocket 升级校验不全 | 补齐方法、Connection、Upgrade、Key 格式、带请求体拒绝 |
-| 1.1.1 | trailer 段无上限 | 100 行 / 32 KB 封顶，超限 431 |
+| 1.2.0 | 响应 Content-Length 少写 → 响应走私原语 | 声明 N 写 <N，连接仍 keep-alive；现废弃连接并抛异常 |
+| 1.2.0 | chunked 请求体无上限（DoS） | `MaxRequestBodySize` 仅对声明 CL 生效；现 CL 与 chunked 统一执行 |
+| 1.2.0 | 未读大请求体导致连接永久挂死 | `DisposeAsync` 先 await 泵，泵阻塞在 FlushAsync；现先断读端并检查 FlushResult |
+| 1.2.0 | 响应头 CRLF 注入 | 头名/头值此前无校验；现在 `NanoHeaderCollection` 设置时拒绝 CR/LF/NUL 与非法头名字符 |
+| 1.2.0 | WebSocket 升级校验不全 | 补齐方法、Connection、Upgrade、Key 格式、带请求体拒绝 |
+| 1.2.0 | trailer 段无上限 | 100 行 / 32 KB 封顶，超限 431 |
 
 ## 安全的非目标（明确不做）
 

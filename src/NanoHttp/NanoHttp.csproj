@@ -19,7 +19,7 @@
   <!-- ==================== NuGet 包元数据 ==================== -->
   <PropertyGroup>
     <PackageId>NanoHttp</PackageId>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Authors>cnefan31</Authors>
     <Company>cnefan31</Company>
     <Product>NanoHttp</Product>
@@ -50,6 +50,7 @@
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../SECURITY.md" Pack="true" PackagePath="/" />
     <None Include="../../NOTICE" Pack="true" PackagePath="/" />
     <None Include="../../docs/API.md" Pack="true" PackagePath="docs/" />
     <None Include="../../CHANGELOG.md" Pack="true" PackagePath="/" />

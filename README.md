@@ -14,7 +14,7 @@ dotnet add package NanoHttp.Server
 dotnet add package NanoHttp
 ```
 
-两个包均已发布到 nuget.org，当前版本 `1.1.1`（变更见 [CHANGELOG.md](CHANGELOG.md)）。
+两个包均已发布到 nuget.org，当前版本 `1.2.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 结构
 
@@ -42,7 +42,7 @@ nanohttp/
 ├─ docs/PERFORMANCE.md       四轮性能实测与优化依据
 ├─ CHANGELOG.md              版本变更记录
 ├─ SECURITY.md               安全策略与上游跟踪 SOP
-├─ docs/REVIEW-2026-12-15.md 代码审阅报告（1.1.1 按它修复）
+├─ docs/REVIEW-2026-12-15.md 代码审阅报告（1.2.0 按它修复）
 └─ docs/PUBLISHING.md        NuGet 受信任发布（OIDC）配置与发布流程
 ```
 
