@@ -23,8 +23,9 @@ public class HttpParser<TRequestHandler> : IHttpParser<TRequestHandler> where TR
 {
     private const int MaxExceptionDetailSize = 128;
 
-    // Kestrel exposes this as an AppContext switch; NanoHttp fixes it at the
-    // protocol-safe default (LF-only request lines are rejected).
+    // Kestrel exposes this as an AppContext switch (Microsoft.AspNetCore.Server.Kestrel.DisableHttp1LineFeedTerminators);
+    // 默认 false = **接受**仅以 LF 结尾的请求行（与 Kestrel 默认一致，更宽松以兼容老客户端）。
+    // 设为 true 才会拒绝 LF-only。NanoHttp 固化为 false，与 Kestrel 默认行为相同。
     private const bool DisableHttp1LineFeedTerminators = false;
 
     private readonly bool _showErrorDetails;

@@ -382,7 +382,7 @@ internal sealed class NanoConnection
         RequestBody? body = null;
         if (_parseState.HasTransferEncoding && _parseState.TransferEncodingChunked)
         {
-            body = new RequestBody(_inputPipe.Reader, -1, chunked: true, _connectionCt, _limits, EnsureContinueSent);
+            body = new RequestBody(_inputPipe.Reader, -1, chunked: true, _connectionCt, _limits, EnsureContinueSentAsync);
         }
         else if (_parseState.ContentLength > 0)
         {
@@ -392,7 +392,7 @@ internal sealed class NanoConnection
                     RequestRejectionReason.RequestBodyTooLarge,
                     _limits.MaxRequestBodySize.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
-            body = new RequestBody(_inputPipe.Reader, _parseState.ContentLength, chunked: false, _connectionCt, _limits, EnsureContinueSent);
+            body = new RequestBody(_inputPipe.Reader, _parseState.ContentLength, chunked: false, _connectionCt, _limits, EnsureContinueSentAsync);
         }
 
         _requestBody = body;
@@ -425,6 +425,18 @@ internal sealed class NanoConnection
             try
             {
                 await handler(request, response).ConfigureAwait(false);
+            }
+            catch (NanoBadRequestException badRequest)
+            {
+                // 请求体超限（413）这类由体泵在 handler 读体时抛出的拒绝：
+                // 按它携带的状态码回写并关闭连接（Kestrel 同做法），不要笼统回 500。
+                _closeAfterResponse = true;
+                if (!_responseStarted)
+                {
+                    try { await WriteSimpleErrorAsync(badRequest.StatusCode, badRequest.Message).ConfigureAwait(false); }
+                    catch (Exception writeEx) when (writeEx is IOException or SocketException or ObjectDisposedException or OperationCanceledException) { }
+                }
+                return false;
             }
             catch (Exception ex)
             {
@@ -499,18 +511,25 @@ internal sealed class NanoConnection
         }
     }
 
-    private void EnsureContinueSent()
+    /// <summary>
+    /// 发送 100 Continue（仅在 Expect: 100-continue 且确实要读体时）。
+    /// 用异步写：同步 <c>Stream.Write</c> 在 SslStream 上是 sync-over-async，
+    /// 高并发下会阻塞线程池线程（评审项 B10）。
+    /// </summary>
+    private async ValueTask EnsureContinueSentAsync()
     {
         if (_continueSent || !_parseState.ExpectContinue) return;
         _continueSent = true;
 
         try
         {
-            _stream.Write(ContinueResponseBytes, 0, ContinueResponseBytes.Length);
-            _stream.Flush();
+            await _stream.WriteAsync(ContinueResponseBytes, _connectionCt).ConfigureAwait(false);
+            await _stream.FlushAsync(_connectionCt).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
         {
+            // 对端已断开：不再回 100，请求体会读不到数据。记一行便于排查。
+            NanoLogging.ContinueWriteFailed(_logger, ex.Message);
         }
     }
 
@@ -697,19 +716,41 @@ internal sealed class NanoConnection
 
         _suppressBody = isHead || statusHasNoBody;
 
+        // 响应框架决策对齐 Kestrel（HttpProtocol.CreateResponseHeaders）：
+        //   · CanWriteResponseBody：HEAD / 204 / 205 / 304 / 1xx 不写体；
+        //   · CanIncludeResponseContentLengthHeader：1xx 与 204 不得带 Content-Length；
+        //   · CanAutoSetContentLengthZeroResponseHeader：HEAD 与 304 不能自动补 CL:0
+        //     （304 本就不该带 CL；HEAD 应镜像 GET 的框架决策）。
         string? contentLengthText;
-        if (status == 204)
+        bool forbidContentLength = status is 204 || (status >= 100 && status < 200);   // RFC 9110 §8.6
+
+        if (forbidContentLength)
         {
             contentLengthText = null;
             _chunkedResponse = false;
         }
         else if (response.ContentLength is long cl)
         {
+            // 显式 CL：即使 HEAD/304 也照写（镜像 GET 的框架决策，RFC 9110 §9.3.2）。
             contentLengthText = cl.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
-        else if (_suppressBody)
+        else if (status == 304)
         {
-            contentLengthText = "0";
+            // 304 不该带 CL（RFC 9110 §15.4.5）；也无需 chunked。
+            contentLengthText = null;
+            _chunkedResponse = false;
+        }
+        else if (isHead)
+        {
+            // HEAD 未显式设 CL：镜像 GET 会怎么框（1.1 → chunked 语义下无需 CL；
+            // 这里不发 CL 也不发 chunked，由连接复用与请求方法约定保证边界）。
+            contentLengthText = null;
+            _chunkedResponse = false;
+        }
+        else if (statusHasNoBody)
+        {
+            contentLengthText = null;
+            _chunkedResponse = false;
         }
         else if (_parseState.Version == HttpVersion.Http11)
         {
@@ -804,6 +845,20 @@ internal sealed class NanoConnection
         if (_responseCompleted) return;
         _responseCompleted = true;
 
+        // 少写校验（对齐 Kestrel 的 VerifyResponseContentLength）：
+        // 声明了 Content-Length 但实际写入不足时，若不处理，连接会带着错位的体继续 keep-alive，
+        // 下游把下一响应的前若干字节吞成上一响应的体 —— 响应走私原语。
+        // 处置：废弃连接（绝不 keep-alive）并抛异常，让上层看到。
+        // 豁免：HEAD/204/304 等 _suppressBody 路径本来不计数；chunked 与连接关闭界定没有声明值。
+        if (!_suppressBody && !_chunkedResponse && !_closeDelimited
+            && _response?.ContentLength is long declared
+            && _responseBytesWritten != declared)
+        {
+            await AbortAsync().ConfigureAwait(false);
+            throw new InvalidOperationException(
+                $"Response Content-Length mismatch: wrote {_responseBytesWritten}, declared {declared}.");
+        }
+
         await FlushHeadAsync(ct).ConfigureAwait(false);
 
         if (_chunkedResponse && !_suppressBody && !_closeDelimited)
@@ -880,11 +935,45 @@ internal sealed class NanoConnection
     {
         if (_upgraded) throw new InvalidOperationException("该连接已升级为 WebSocket。");
 
+        // RFC 6455 §4.2.1 的握手校验（对齐 Kestrel 的 upgrade 守卫）：
+        //  · 方法必须是 GET；
+        //  · Connection 含 Upgrade、Upgrade 含 websocket；
+        //  · Sec-WebSocket-Version 必须是 13；
+        //  · Sec-WebSocket-Key 必须存在且是 16 字节的 base64（24 字符且以 == 结尾）；
+        //  · **带请求体的升级必须拒绝**（Kestrel：upgrade && CL==0 && 无 TE）：
+        //    残留的请求体字节会被 WebSocket 帧解析器当作帧，造成去同步。
+        if (!string.Equals(_parseState.Method, "GET", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("WebSocket 握手必须是 GET 请求。");
+        }
+
+        string? connection = _requestHeaders["Connection"];
+        if (connection is null || !connection.Contains("upgrade", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("WebSocket 握手缺少 Connection: Upgrade。");
+        }
+
+        string? upgrade = _requestHeaders["Upgrade"];
+        if (upgrade is null || !upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("WebSocket 握手缺少 Upgrade: websocket。");
+        }
+
         string? key = _requestHeaders["Sec-WebSocket-Key"];
         string? secVersion = _requestHeaders["Sec-WebSocket-Version"];
         if (string.IsNullOrEmpty(key) || !string.Equals(secVersion, "13", StringComparison.Ordinal))
         {
             throw new InvalidOperationException("WebSocket 握手请求不合法（缺少 Sec-WebSocket-Key 或版本不是 13）。");
+        }
+
+        if (key.Length != 24 || !key.EndsWith("==", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Sec-WebSocket-Key 不是 16 字节的 base64 值。");
+        }
+
+        if (_parseState.HasTransferEncoding || _parseState.ContentLength > 0)
+        {
+            throw new InvalidOperationException("带请求体的 WebSocket 升级请求不被接受。");
         }
 
         string accept = ComputeSecWebSocketAccept(key);

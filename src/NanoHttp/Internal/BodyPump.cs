@@ -15,6 +15,10 @@ namespace NanoHttp.Internal;
 /// </summary>
 internal sealed class RequestBody
 {
+    // trailer 段限额（对齐 header 限额量级；trailer 不进头集合，只防无限占用连接）。
+    private const int MaxTrailerLines = 100;
+    private const long MaxTrailerBytes = 32 * 1024;
+
     private readonly Pipe _pipe = new(new PipeOptions(
         pauseWriterThreshold: 64 * 1024,
         resumeWriterThreshold: 16 * 1024,
@@ -25,7 +29,7 @@ internal sealed class RequestBody
     private readonly long _contentLength;   // >=0：定长；-1：chunked
     private readonly CancellationToken _connectionCt;
     private readonly NanoHttpLimits _limits;
-    private readonly Action _ensureContinue;
+    private readonly Func<ValueTask> _ensureContinue;
     private Task? _pumpTask;
     private Stream? _stream;
     private volatile bool _completed;
@@ -36,7 +40,7 @@ internal sealed class RequestBody
         bool chunked,
         CancellationToken connectionCt,
         NanoHttpLimits limits,
-        Action ensureContinue)
+        Func<ValueTask> ensureContinue)
     {
         _input = input;
         _contentLength = chunked ? -1 : contentLength;
@@ -60,6 +64,12 @@ internal sealed class RequestBody
     /// <summary>停止泵并释放。</summary>
     public async ValueTask DisposeAsync()
     {
+        // 先断读端，再等泵：泵可能正阻塞在 FlushAsync（体 Pipe 写满且无人读），
+        // 若先 await 泵就会死锁——没有任何取消源能唤醒它（头读完后读定时器已撤，
+        // RequestBodyTimeout 只挂在 ReadAsync 上，不覆盖 FlushAsync）。
+        // 读端 Complete 后 FlushAsync 立即返回 IsCompleted=true，泵随即退出。
+        _pipe.Reader.Complete();
+
         if (_pumpTask is not null)
         {
             try { await _pumpTask.ConfigureAwait(false); }
@@ -67,7 +77,6 @@ internal sealed class RequestBody
             _pumpTask = null;
         }
         _pipe.Writer.Complete();
-        _pipe.Reader.Complete();
     }
 
     /// <summary>中止泵（连接中断/异常时）。</summary>
@@ -80,7 +89,6 @@ internal sealed class RequestBody
     private void StartPump()
     {
         if (_pumpTask is not null) return;
-        _ensureContinue();
         _pumpTask = Task.Run(PumpAsync);
     }
 
@@ -93,6 +101,9 @@ internal sealed class RequestBody
 
         try
         {
+            // 100-continue 在泵启动时异步写出（对齐 Kestrel：读体之前才发）。
+            await _ensureContinue().ConfigureAwait(false);
+
             if (_contentLength >= 0)
             {
                 long remaining = _contentLength;
@@ -114,7 +125,11 @@ internal sealed class RequestBody
                     _input.AdvanceTo(buffer.GetPosition(take));
                     remaining -= take;
                     received += take;
-                    await _pipe.Writer.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+                    if (!await FlushOrStopAsync(timeoutCts).ConfigureAwait(false))
+                    {
+                        StopPump();
+                        return;
+                    }
 
                     startTicks = CheckRate(timeoutCts, startTicks, ref received, ref rateChecked, result);
                 }
@@ -142,10 +157,20 @@ internal sealed class RequestBody
                     if (size == 0)
                     {
                         // trailer 段：读到空行为止；trailer 不进入请求头集合（防走私/覆盖）。
+                        // 限额（防慢速滴注 trailer 无限占用连接）：行数与总字节都封顶。
+                        int trailerLines = 0;
+                        long trailerBytes = 0;
                         while (true)
                         {
                             string trailer = await ReadLineAsync(timeoutCts).ConfigureAwait(false);
                             if (trailer.Length == 0) break;
+
+                            trailerLines++;
+                            trailerBytes += trailer.Length + 2;
+                            if (trailerLines > MaxTrailerLines || trailerBytes > MaxTrailerBytes)
+                            {
+                                throw NanoBadRequestExceptionFactory.GetException(RequestRejectionReason.TooManyHeaders);
+                            }
                         }
                         break;
                     }
@@ -172,7 +197,22 @@ internal sealed class RequestBody
                         _input.AdvanceTo(buffer.GetPosition(take));
                         remaining -= take;
                         received += take;
-                        await _pipe.Writer.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+
+                        // chunked 体同样受 MaxRequestBodySize 约束（对齐 Kestrel 的
+                        // MessageBody.OnObservedBytesExceedMaxRequestBodySize：CL 与 chunked 统一执行）。
+                        // 之前只有「声明的 Content-Length」路径检查，chunked 可无限发送 → 无上限上传 DoS。
+                        if (received > _limits.MaxRequestBodySize)
+                        {
+                            throw NanoBadRequestExceptionFactory.GetException(
+                                RequestRejectionReason.RequestBodyTooLarge,
+                                _limits.MaxRequestBodySize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        }
+
+                        if (!await FlushOrStopAsync(timeoutCts).ConfigureAwait(false))
+                    {
+                        StopPump();
+                        return;
+                    }
                         startTicks = CheckRate(timeoutCts, startTicks, ref received, ref rateChecked, result);
                     }
 
@@ -188,6 +228,23 @@ internal sealed class RequestBody
             _completed = true;
             _pipe.Writer.Complete(ex);
         }
+    }
+
+    /// <summary>读端已放弃：标记完成并收尾写端，泵退出。</summary>
+    private void StopPump()
+    {
+        _completed = true;
+        try { _pipe.Writer.Complete(); } catch (InvalidOperationException) { }
+    }
+
+    /// <summary>
+    /// Flush 到体 Pipe。返回 false 表示读端已放弃（IsCompleted），泵应立即停止——
+    /// 早期实现忽略 FlushResult，读端放弃后泵仍继续读 socket，连接挂死。
+    /// </summary>
+    private async ValueTask<bool> FlushOrStopAsync(CancellationTokenSource timeoutCts)
+    {
+        FlushResult flush = await _pipe.Writer.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+        return !flush.IsCompleted;
     }
 
     private ValueTask<ReadResult> ReadWithTimeoutAsync(CancellationTokenSource timeoutCts)

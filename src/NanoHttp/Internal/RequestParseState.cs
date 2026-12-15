@@ -189,7 +189,13 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
         else if (nameText.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
         {
             _state.HasTransferEncoding = true;
-            _state.TransferEncodingValue = valueText;
+            // 多个 Transfer-Encoding 头按 RFC 9110 §5.3 逗号合并（对齐 Kestrel：
+            // HttpRequestHeaders.HeaderTransferEncoding 由 StringValues 拼成 ", " 序列）。
+            // 早期实现是「最后一个头生效」：`Transfer-Encoding: chunked` 后跟一个空值 TE 头
+            // 会被判成 FinalTransferCodingNotChunked(400)，而 Kestrel 合并后仍以 chunked 收尾（200）。
+            _state.TransferEncodingValue = _state.TransferEncodingValue is null
+                ? valueText
+                : _state.TransferEncodingValue + ", " + valueText;
         }
         else if (nameText.Equals("Host", StringComparison.OrdinalIgnoreCase))
         {
@@ -229,15 +235,25 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
             }
         }
 
-        // Transfer-Encoding 的最终编码必须是 chunked（RFC 7230 §3.3.3）。
+        // Transfer-Encoding 的最终编码必须是 chunked（RFC 9112 §6.3）。
+        // 全部 TE 头已合并成一个逗号列表，取最后一个「非空」元素（对齐 Kestrel 的
+        // HttpHeaders.GetFinalTransferCoding：跳过空项与空白）。
         if (_state.HasTransferEncoding)
         {
             string te = _state.TransferEncodingValue ?? string.Empty;
-            string last = te;
-            int comma = te.LastIndexOf(',');
-            if (comma >= 0) last = te[(comma + 1)..];
-            last = last.Trim();
-            if (!last.Equals("chunked", StringComparison.OrdinalIgnoreCase))
+            string merged = te;
+            ReadOnlySpan<char> span = merged.AsSpan();
+            ReadOnlySpan<char> lastToken = ReadOnlySpan<char>.Empty;
+            while (!span.IsEmpty)
+            {
+                int comma = span.IndexOf(',');
+                ReadOnlySpan<char> piece = comma < 0 ? span : span[..comma];
+                piece = piece.Trim();
+                if (!piece.IsEmpty) lastToken = piece;
+                span = comma < 0 ? ReadOnlySpan<char>.Empty : span[(comma + 1)..];
+            }
+
+            if (lastToken.IsEmpty || !lastToken.Equals("chunked", StringComparison.OrdinalIgnoreCase))
             {
                 NanoBadRequestExceptionFactory.Throw(RequestRejectionReason.FinalTransferCodingNotChunked, te);
             }

@@ -22,6 +22,9 @@ internal static partial class NanoLogging
 
     [LoggerMessage(EventId = 3002, Level = LogLevel.Error, Message = "请求处理器异常")]
     public static partial void HandlerError(ILogger logger, Exception ex);
+
+    [LoggerMessage(EventId = 3003, Level = LogLevel.Warning, Message = "写 100-continue 失败：{Reason}")]
+    public static partial void ContinueWriteFailed(ILogger logger, string reason);
 }
 
 /// <summary>日志器为空时的空实现。</summary>

@@ -1,6 +1,9 @@
 namespace NanoHttp;
 
-/// <summary>连接与请求限额。默认值与 Kestrel 对齐（见 docs/nanoserver-kestrel.md §6.3）。</summary>
+/// <summary>
+/// 连接与请求限额。默认值与 Kestrel 对齐（见仓库 docs/PERFORMANCE.md 与上游
+/// <c>KestrelServerLimits</c> 的默认值）。
+/// </summary>
 public sealed class NanoHttpLimits
 {
     /// <summary>最大并发连接数，超出后新连接直接关闭。</summary>

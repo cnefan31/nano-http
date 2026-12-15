@@ -1,4 +1,5 @@
 using System.Collections;
+using NanoHttp.Parsing;
 
 namespace NanoHttp.Http;
 
@@ -45,7 +46,8 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     /// <summary>设置头值（覆盖同名全部旧值）。</summary>
     public void Set(string name, string value)
     {
-        ArgumentException.ThrowIfNullOrEmpty(name);
+        ValidateName(name);
+        ValidateValue(value);
 
         if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
         {
@@ -61,7 +63,8 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
     /// <summary>追加一个头值（同名多值）。</summary>
     public void Add(string name, string value)
     {
-        ArgumentException.ThrowIfNullOrEmpty(name);
+        ValidateName(name);
+        ValidateValue(value);
 
         if (_multi is not null && _multi.TryGetValue(name, out List<string>? values))
         {
@@ -79,6 +82,40 @@ public sealed class NanoHeaderCollection : IEnumerable<KeyValuePair<string, stri
         // 第二个值：升级为多值存储。
         _multi ??= new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         _multi[name] = new List<string>(2) { first, value };
+    }
+
+    /// <summary>
+    /// 头名校验：必须是合法的 token 字符（RFC 9110 §5.6.2），否则写响应时会拆分头。
+    /// </summary>
+    private static void ValidateName(string name)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        if (HttpCharacters.IndexOfInvalidTokenChar(name.AsSpan()) >= 0)
+        {
+            throw new ArgumentException($"非法的 HTTP 头名：{name}", nameof(name));
+        }
+    }
+
+    /// <summary>
+    /// 头值校验：禁止 CR / LF / NUL（响应头注入的正源）。其余可见字符与 HTAB 允许。
+    /// <para>
+    /// 上层若把 URL 解码后的用户输入（查询串可含 %0D%0A）写进 Location / Content-Disposition
+    /// 等响应头，没有这道校验就会构成响应拆分。
+    /// </para>
+    /// </summary>
+    private static void ValidateValue(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        if (value.AsSpan().IndexOfAny('\r', '\n', '\0') >= 0)
+        {
+            throw new ArgumentException($"HTTP 头值不得包含 CR/LF/NUL：{Sanitize(value)}", nameof(value));
+        }
+    }
+
+    private static string Sanitize(string value)
+    {
+        // 错误消息里不要回显原样的 CR/LF 字节，避免把注入内容写进日志。
+        return value.Replace('\r', ' ').Replace('\n', ' ').Replace('\0', ' ');
     }
 
     /// <summary>读取同名全部值。不存在时返回空数组。</summary>

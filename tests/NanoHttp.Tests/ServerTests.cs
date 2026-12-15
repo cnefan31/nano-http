@@ -388,4 +388,444 @@ public class ServerTests
         Assert.Contains("Content-Length: 4", response);
         Assert.DoesNotContain("abcd", response);
     }
+    // ---------------- B1：Content-Length 少写 ----------------
+
+    [Fact]
+    public async Task UnderwrittenContentLengthAbortsConnection()
+    {
+        int requests = 0;
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            Interlocked.Increment(ref requests);
+            if (req.Path == "/short")
+            {
+                res.ContentLength = 100;
+                // 只写 5 字节就返回：声明 100，实际 5
+                return res.Body.WriteAsync(Encoding.UTF8.GetBytes("hello")).AsTask();
+            }
+            return res.WriteAsync("ok");
+        });
+
+        // 用一个连接发两个请求：第一个少写必须导致连接废弃，第二个不得被服务
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /short HTTP/1.1\r\nHost: a\r\n\r\n"));
+
+        using var cts = new CancellationTokenSource(3000);
+        var sb = new StringBuilder();
+        byte[] buf = new byte[1024];
+        try
+        {
+            while (true)
+            {
+                int read = await stream.ReadAsync(buf, cts.Token);
+                if (read == 0) break;
+                sb.Append(Encoding.ASCII.GetString(buf, 0, read));
+            }
+        }
+        catch (OperationCanceledException) { }
+
+        Assert.Contains("Content-Length: 100", sb.ToString());
+        Assert.Contains("hello", sb.ToString());
+        // 连接被废弃：第二请求没法在同一连接上被服务
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+        Assert.Equal(1, Volatile.Read(ref requests));
+    }
+
+    [Fact]
+    public async Task OverwrittenContentLengthStillThrows()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            res.ContentLength = 4;
+            return res.Body.WriteAsync(Encoding.UTF8.GetBytes("abcdefgh")).AsTask();
+        });
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.DoesNotContain("abcdefgh", response);
+    }
+
+    [Fact]
+    public async Task HeadWithContentLengthIsNotAffectedByUnderwriteCheck()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            res.ContentLength = 100;
+            return Task.CompletedTask;   // HEAD：不写体，但声明了 CL
+        });
+
+        string response = await server.RawAsync(
+            "HEAD / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", timeoutMs: 1500);
+        Assert.Contains("Content-Length: 100", response);
+        Assert.Contains("200", response);
+    }
+
+    [Fact]
+    public async Task ChunkedResponseIsNotAffectedByUnderwriteCheck()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            // 不设 ContentLength → chunked
+            await res.Body.WriteAsync(Encoding.UTF8.GetBytes("part"));
+            await res.CompleteAsync();
+        });
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("Transfer-Encoding: chunked", response);
+        Assert.Contains("4\r\npart", response);
+    }
+
+    // ---------------- B2：chunked 体上限 ----------------
+
+    [Fact]
+    public async Task ChunkedRequestBodyExceedingLimitIsRejectedWith413()
+    {
+        await using var server = await TestServer.StartAsync(
+            async (req, res) =>
+            {
+                // handler 读完全部请求体（直到 0）；超限时体泵会抛 413
+                byte[] buf = new byte[8192];
+                while (await req.InputStream.ReadAsync(buf) > 0) { }
+                await res.WriteAsync("ok");
+            },
+            o => o.Limits.MaxRequestBodySize = 1024);
+
+        // 发送 2KB chunked 体
+        var body = new StringBuilder();
+        body.Append("POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        body.Append("400\r\n");
+        body.Append(new string('a', 1024));
+        body.Append("\r\n");
+        body.Append("400\r\n");
+        body.Append(new string('b', 1024));
+        body.Append("\r\n0\r\n\r\n");
+
+        string response = await server.RawAsync(body.ToString(), timeoutMs: 3000);
+        Assert.Contains("413", response);
+        Assert.Contains("Connection: close", response);
+    }
+
+    [Fact]
+    public async Task ContentLengthBodyExceedingLimitIsRejectedWith413()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.Limits.MaxRequestBodySize = 100);
+
+        string response = await server.RawAsync(
+            "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 200\r\nConnection: close\r\n\r\n" + new string('a', 200));
+        Assert.Contains("413", response);
+    }
+
+    // ---------------- B3：未读请求体不得挂死 ----------------
+
+    [Fact]
+    public async Task UnreadRequestBodyDoesNotHangConnection()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),   // 完全不读请求体
+            o => o.Limits.MaxRequestBodySize = 4 * 1024 * 1024);
+
+        // 发 1MB 体但不读 → 修好后应在有限时间内结束并断连
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+
+        const int Size = 1024 * 1024;
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            $"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: {Size}\r\n\r\n"));
+        byte[] chunk = new byte[16 * 1024];
+        Array.Fill(chunk, (byte)'x');
+
+        using var cts = new CancellationTokenSource(8000);
+        try
+        {
+            for (int sent = 0; sent < Size; sent += chunk.Length)
+            {
+                await stream.WriteAsync(chunk, cts.Token);
+            }
+
+            byte[] buf = new byte[1024];
+            while (true)
+            {
+                int read = await stream.ReadAsync(buf, cts.Token);
+                if (read == 0) break;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { /* 服务端关连接导致 reset：预期 */ }
+
+        // 服务器应仍在接受新连接
+        string second = await server.RawAsync("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("200", second);
+    }
+
+    [Fact]
+    public async Task UnreadRequestBodyRepeatedDoesNotExhaustServer()
+    {
+        // B3 的验收口径：未读 1MB 体 × 20 次，无挂死、无连接泄漏，服务持续可用。
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"),
+            o => o.Limits.MaxRequestBodySize = 4 * 1024 * 1024);
+
+        const int Size = 1024 * 1024;
+        byte[] chunk = new byte[16 * 1024];
+        Array.Fill(chunk, (byte)'y');
+
+        for (int round = 0; round < 20; round++)
+        {
+            using var socket = new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetwork,
+                System.Net.Sockets.SocketType.Stream,
+                System.Net.Sockets.ProtocolType.Tcp);
+            await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+            using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                $"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: {Size}\r\n\r\n"));
+
+            using var cts = new CancellationTokenSource(5000);
+            try
+            {
+                for (int sent = 0; sent < Size; sent += chunk.Length)
+                {
+                    await stream.WriteAsync(chunk, cts.Token);
+                }
+                byte[] b = new byte[256];
+                while (await stream.ReadAsync(b, cts.Token) > 0) { }
+            }
+            catch (OperationCanceledException) { Assert.Fail($"第 {round} 轮挂死"); }
+            catch (IOException) { /* 服务端关连接 */ }
+        }
+
+        Assert.Equal(0, server.Server.ConnectionCount);
+        string last = await server.RawAsync("GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("200", last);
+    }
+    // ---------------- B4：响应头 CRLF 注入 ----------------
+
+    [Fact]
+    public void HeaderValueWithCrLfIsRejected()
+    {
+        var headers = new NanoHeaderCollection();
+        Assert.Throws<ArgumentException>(() => headers["X-Test"] = "a\r\nX-Injected: 1");
+        Assert.Throws<ArgumentException>(() => headers.Add("X-Test", "a\nb"));
+        Assert.Throws<ArgumentException>(() => headers.Set("X-Test", "a\0b"));
+    }
+
+    [Fact]
+    public void HeaderNameWithInvalidTokenCharsIsRejected()
+    {
+        var headers = new NanoHeaderCollection();
+        Assert.Throws<ArgumentException>(() => headers["Bad Name"] = "1");
+        Assert.Throws<ArgumentException>(() => headers["X-Bad:\r\n"] = "1");
+    }
+
+    [Fact]
+    public void ValidHeaderNameAndValueStillWork()
+    {
+        var headers = new NanoHeaderCollection();
+        headers["X-Ok"] = "value with spaces; and=chars/1";
+        headers.Add("Set-Cookie", "a=b; Path=/");
+        Assert.Equal("value with spaces; and=chars/1", headers["X-Ok"]);
+        Assert.Single(headers.GetValues("Set-Cookie"));
+    }
+
+    [Fact]
+    public async Task HeaderInjectionAttemptInHandlerFailsLoudly()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            // 模拟上层把 URL 解码后的输入放进响应头
+            res.Headers["Location"] = "/next?x=a\r\nX-Injected: 1";
+            return res.WriteAsync("ok");
+        });
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.DoesNotContain("X-Injected", response);
+    }
+
+    // ---------------- B5：WebSocket 升级校验 ----------------
+
+    [Fact]
+    public async Task WebSocketUpgradeWithoutUpgradeHeaderIsRejected()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("unexpected"),
+            o => { });
+
+        // 缺 Upgrade: websocket（但带 WebSocket 必需头）
+        string response = await server.RawAsync(
+            "GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        Assert.DoesNotContain("101", response);
+    }
+
+    [Fact]
+    public async Task WebSocketUpgradeWithBodyIsRejected()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            throw new InvalidOperationException("handler 不该被调用：带体的升级应在握手处拒绝");
+        });
+
+        string response = await server.RawAsync(
+            "POST /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" +
+            "Content-Length: 4\r\n\r\nbody");
+        Assert.DoesNotContain("101", response);
+    }
+
+    [Fact]
+    public async Task WebSocketUpgradeWithBadKeyIsRejected()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("x"));
+
+        string response = await server.RawAsync(
+            "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: not-a-valid-key\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        Assert.DoesNotContain("101", response);
+    }
+
+    // ---------------- B6：HEAD / 304 响应框架 ----------------
+
+    [Fact]
+    public async Task HeadResponseWithoutExplicitContentLengthIsNotZero()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+            res.WriteAsync("hello world"));
+
+        string response = await server.RawAsync(
+            "HEAD /h HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", timeoutMs: 1500);
+        Assert.Contains("200", response);
+        // 不该是之前那个框架错误给出的 CL:0
+        Assert.DoesNotContain("Content-Length: 0", response);
+        Assert.DoesNotContain("hello world", response);
+    }
+
+    [Fact]
+    public async Task NotModifiedResponseHasNoContentLength()
+    {
+        await using var server = await TestServer.StartAsync((req, res) =>
+        {
+            res.StatusCode = 304;
+            return res.CompleteAsync().AsTask();
+        });
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("304", response);
+        Assert.DoesNotContain("Content-Length", response);
+    }
+
+    [Fact]
+    public async Task NoContentResponseHasNoContentLength()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteNoContentAsync());
+
+        string response = await server.RawAsync("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Contains("204", response);
+        Assert.DoesNotContain("Content-Length", response);
+    }
+
+    // ---------------- B7：trailer 限额 ----------------
+
+    [Fact]
+    public async Task HugeTrailerIsRejected()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            byte[] b = new byte[4096];
+            while (await req.InputStream.ReadAsync(b) > 0) { }
+            await res.WriteAsync("ok");
+        });
+
+        // 300 行 trailer（超 MaxTrailerLines=100）
+        var sb = new StringBuilder();
+        sb.Append("POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        sb.Append("0\r\n");
+        for (int i = 0; i < 300; i++) sb.Append($"X-T{i}: v{i}\r\n");
+        sb.Append("\r\n");
+
+        string response = await server.RawAsync(sb.ToString(), timeoutMs: 3000);
+        // trailer 超限沿用 TooManyHeaders → 431（与头数超限同一语义）
+        Assert.Contains("431", response);
+    }
+
+    // ---------------- B8：Transfer-Encoding 合并校验 ----------------
+
+    [Fact]
+    public async Task MultipleTransferEncodingHeadersAreMerged()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            byte[] b = new byte[1024];
+            while (await req.InputStream.ReadAsync(b) > 0) { }
+            await res.WriteAsync("ok");
+        });
+
+        // chunked 后跟空值 TE 头：合并后仍在末尾 → 200（与 Kestrel 一致）
+        string response = await server.RawAsync(
+            "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n" +
+            "Transfer-Encoding: \r\nConnection: close\r\n\r\n0\r\n\r\n");
+        Assert.Contains("200", response);
+    }
+
+    [Fact]
+    public async Task NonFinalTransferEncodingIsRejected()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("ok"));
+
+        // chunked 之后又跟 gzip：最终编码非 chunked → 400
+        string response = await server.RawAsync(
+            "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n" +
+            "Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n");
+        Assert.Contains("400", response);
+    }
+
+    // ---------------- B10：100-continue 异步 ----------------
+
+    [Fact]
+    public async Task ExpectContinueStillGets100Continue()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            byte[] b = new byte[1024];
+            int n = await req.InputStream.ReadAsync(b);
+            await res.WriteAsync("got:" + n);
+        });
+
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(
+            "POST /x HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"));
+
+        using var cts = new CancellationTokenSource(3000);
+        byte[] buf = new byte[1024];
+        int read = await stream.ReadAsync(buf, cts.Token);
+        string first = Encoding.ASCII.GetString(buf, 0, read);
+        Assert.Contains("100", first);
+
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("hello"));
+        var sb = new StringBuilder();
+        while (true)
+        {
+            int n = await stream.ReadAsync(buf, cts.Token);
+            if (n == 0) break;
+            sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+        }
+        Assert.Contains("got:5", sb.ToString());
+    }
 }

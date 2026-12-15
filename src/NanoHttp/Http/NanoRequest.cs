@@ -100,6 +100,12 @@ public sealed class NanoRequest
     /// <para>
     /// 调用前应校验 <see cref="IsWebSocketRequest"/>。握手完成后本连接不再回到 keep-alive 循环。
     /// </para>
+    /// <para>
+    /// <b>重要（生命周期）</b>：WebSocket 的收包循环必须写在 <b>本请求的处理器内部</b>——
+    /// 处理器返回即视为请求结束，连接会被关闭。也就是说不要写
+    /// <c>var ws = await req.AcceptWebSocketAsync(); return;</c>（连接会被立即拆掉），
+    /// 而要像 <c>WebSocketHub.AcceptAsync</c> 那样在处理器内 await 收包循环直到关闭。
+    /// </para>
     /// </summary>
     public Task<WebSocket> AcceptWebSocketAsync(string? subProtocol = null, CancellationToken ct = default)
         => _connection.UpgradeToWebSocketAsync(subProtocol, ct);

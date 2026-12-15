@@ -1,5 +1,50 @@
 # 变更记录
 
+## 1.1.1（2026-12-15）
+
+按 `docs/REVIEW-2026-12-15.md` 的评估报告逐项修复。**3 个高危缺陷、7 个中危缺陷、
+2 个文档问题**全部处理，并补了对应的回归测试（测试 39 → 61 项）。
+
+### 高危（可远程触发，P0）
+
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| B1 | 响应声明 `Content-Length` 但少写：连接仍 keep-alive，下一响应前若干字节被对上一条请求的体 → **响应走私原语** | `CompleteResponseAsync` 完成时比对 `_responseBytesWritten` 与声明值，不符则 `AbortAsync()` 废弃连接并抛 `InvalidOperationException`（对齐 Kestrel `VerifyResponseContentLength`）；HEAD/204/304（`_suppressBody`）与 chunked/close-delimited 豁免 |
+| B2 | **chunked 请求体不受 `MaxRequestBodySize` 约束**（无上限上传 DoS） | 体泵 chunked 分支按实际观测字节执行上限，超限抛 413 `RequestBodyTooLarge`（对齐 `MessageBody.OnObservedBytesExceedMaxRequestBodySize`）；handler 内抛出的 `NanoBadRequestException` 现在按其 `StatusCode` 回写并关连接（此前笼统回 500） |
+| B3 | **未读的大请求体导致 `DisposeAsync` 死锁**，连接永久挂死（可耗尽连接槽位） | `RequestBody.DisposeAsync` 先 `_pipe.Reader.Complete()` 再 await 泵；`PumpAsync` 所有 `FlushAsync` 改为检查 `FlushResult.IsCompleted`（读端放弃即停泵）；引入 `FlushOrStopAsync`/`StopPump` |
+
+### 中危（P1/P3）
+
+| 编号 | 问题 | 修复 |
+|---|---|---|
+| B4 | 响应头 CRLF 注入（查询串可含 `%0D%0A`） | `NanoHeaderCollection.Set/Add` 校验名字为合法 token 字符、值不含 CR/LF/NUL；报错消息不回显原字节 |
+| B5 | WebSocket 升级校验不全（缺方法/Upgrade/Connection/Key 格式检查；**未拒绝带请求体的升级**） | 补齐 RFC 6455 §4.2.1 全部守卫；`HasTransferEncoding \|\| ContentLength > 0` 直接拒绝 |
+| B6 | HEAD 未显式设 CL 时回 `Content-Length: 0`；304 回 CL:0 | 对齐 Kestrel `CanAutoSetContentLengthZeroResponseHeader`：HEAD 不自动补 CL（镜像 GET 决策）、304 不发 CL、204/1xx 不得带 CL |
+| B7 | trailer 段无上限（慢速滴注占连接） | trailer 限额 100 行 / 32 KB，超限 431（沿用 `TooManyHeaders`） |
+| B8 | 多个 `Transfer-Encoding` 头「最后一个头生效」，空值 TE 会把 chunked 判成非 chunked | 按逗号合并全部 TE 值、取最后一个非空 token（对齐 `HttpHeaders.GetFinalTransferCoding`）。**注**：评审报告建议的「重复 chunked 必须 400」经实测**与 Kestrel 不符**——Kestrel 对 `chunked, chunked` 返回 200，本库未采纳该建议，改为与上游一致（16 组 TE 组合差分测试与 Kestrel 完全一致） |
+| B9 | WS 生命周期绑定 handler（升级后即返回会断连） | 在 `AcceptWebSocketAsync` 的 XML 文档显著标注：收包循环必须写在处理器内 |
+| B10 | 100-continue 用同步 `Stream.Write`（SslStream 上 sync-over-async）且吞异常 | 改 `EnsureContinueSentAsync`（异步写 + flush），失败记 `ContinueWriteFailed`（事件 3003） |
+
+### 文档与流程
+
+| 编号 | 修复 |
+|---|---|
+| D1 | `Parsing/HttpParser.cs` 那条与行为相反的注释已改正：`DisableHttp1LineFeedTerminators = false` 表示**接受** LF-only 请求行（Kestrel 默认） |
+| D2 | `NanoHttpLimits` 注释里不存在的 `docs/nanoserver-kestrel.md §6.3` 引用已移除 |
+| — | 新增 **`SECURITY.md`**：漏洞报告渠道、支持范围、**上游跟踪 SOP**（每个 .NET servicing 版本 diff 上游 `Kestrel/Core/src/Internal/Http/` 的步骤与已对齐行为清单） |
+
+### 回归测试
+
+新增 22 项（39 → 61）：CL 少写废弃连接、CL 超写、HEAD 不误伤、chunked 不受少写校验影响、
+chunked 超限 413、CL 超限 413、未读 1MB 体 20 轮不挂死不泄漏、响应头 CRLF 注入被拒、
+头名校验、WS 缺 Upgrade / 带体 / 坏 Key 被拒、HEAD 不回 CL:0、304 无 CL、204 无 CL、
+trailer 超限 431、多 TE 头合并、非末位 chunked 400、Expect: 100-continue 仍工作。
+
+### 未改动（诚实边界）
+
+- `NanoHttp.Server` 上层（JWT/SSRF/静态文件）未逐行安全审计（评审报告附录 C 已说明）。
+- 上游安全语料批量移植（评审 §7.1 的 P2）未做，本次只补了 22 项针对性回归。
+
 ## 1.1.0（2026-12-15）
 
 ### 性能：每请求分配 2,854 B → 1 B（-99.9%）
