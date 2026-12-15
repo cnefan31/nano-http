@@ -37,6 +37,7 @@ nanohttp/
 ├─ tools/bench-ab.sh         JIT vs NativeAOT 对照
 ├─ tools/bench-compare.sh    与 NanoServer 同机交替 A/B 压测
 ├─ tools/alloc-probe/        每请求分配字节数测量
+├─ tools/soak.py             长时稳定性压测（每秒采样内存/GC/线程/CPU）
 ├─ docs/API.md               API 手册（含与 NanoServer 差异表）
 ├─ docs/PERFORMANCE.md       四轮性能实测与优化依据
 ├─ CHANGELOG.md              版本变更记录
@@ -194,6 +195,11 @@ dotnet run --project samples/NanoHttp.Sample -- --standalone
 同机对照最新 .NET 10 Kestrel：吞吐已持平或略高（health 83–92k vs 68–72k，静态 44.4k vs 43.9k），
 每请求分配仍差 288 B（Kestrel 用惰性头值视图，其 `Headers[name]` 为 `StringValues`）。
 优化项与否决项见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 7、8、9 节。
+
+长时稳定性（10 分钟 soak，100 并发，约 76 M 请求）：吞吐中位 126.9k req/s、波动 2.3%、
+p99 2.2 ms、零错误；workingSet 30 MB 封顶无增长、GC 堆每 2 分钟段中位一致（6.5 MB）、
+gen2 每 40 秒一次、GC 暂停占 0.91% 墙钟、CPU 中位 368%（约 3.7 / 10 核）。详见
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) 第 4 节。
 
 ## 许可
 
