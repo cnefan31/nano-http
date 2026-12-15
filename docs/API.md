@@ -40,6 +40,7 @@
 ### 2.4 NanoHttpOptions / NanoHttpLimits / NanoListenOptions
 
 `NanoHttpOptions`：`Limits` `Logger` `NoDelay`(true) `AcceptRetryDelayMilliseconds`(10) `ShutdownTimeout`(10s)
+`Backlog`(512) `CreateBoundListenSocket`（`Func<IPEndPoint, Socket?>`，返回 null 回退默认；对齐 Kestrel 同名钩子）
 
 `NanoHttpLimits` 默认值见 README 表格。
 

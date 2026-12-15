@@ -141,6 +141,8 @@ jobs:
             ## 文档
 
             - [API 手册](https://github.com/cnefan31/nano-http/blob/main/docs/API.md)
+            - [变更记录](https://github.com/cnefan31/nano-http/blob/main/CHANGELOG.md)
+            - [性能实测](https://github.com/cnefan31/nano-http/blob/main/docs/PERFORMANCE.md)
             - [发布手册](https://github.com/cnefan31/nano-http/blob/main/docs/PUBLISHING.md)
 
-            包内也包含 `README.md`、`LICENSE`、`NOTICE` 与 `docs/API.md`。
+            包内也包含 `README.md`、`LICENSE`、`NOTICE`、`CHANGELOG.md` 与 `docs/API.md`。
