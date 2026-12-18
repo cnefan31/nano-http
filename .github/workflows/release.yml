@@ -65,6 +65,12 @@ jobs:
       - name: MCP 协议自测
         run: dotnet samples/NanoHttp.Mcp.Sample/bin/Release/net10.0/nanohttp-mcp-sample.dll --selftest
 
+      - name: OPC UA 测试
+        run: dotnet test tests/NanoHttp.OpcUa.Tests/NanoHttp.OpcUa.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: OPC UA 协议自测
+        run: dotnet samples/NanoHttp.OpcUa.Sample/bin/Release/net10.0/nanohttp-opcua-sample.dll --selftest
+
       - name: 运行示例并执行安全回归
         run: |
           dotnet samples/NanoHttp.Sample/bin/Release/net10.0/nanohttp-sample.dll &
@@ -88,6 +94,7 @@ jobs:
           dotnet pack src/NanoHttp/NanoHttp.csproj -c Release --no-build -o artifacts /p:Version=${{ steps.ver.outputs.version }}
           dotnet pack src/NanoHttp.Server/NanoHttp.Server.csproj -c Release --no-build -o artifacts /p:Version=${{ steps.ver.outputs.version }}
           dotnet pack src/NanoHttp.Mcp/NanoHttp.Mcp.csproj -c Release --no-build -o artifacts /p:Version=${{ steps.ver.outputs.version }}
+          dotnet pack src/NanoHttp.OpcUa/NanoHttp.OpcUa.csproj -c Release --no-build -o artifacts /p:Version=${{ steps.ver.outputs.version }}
 
       - name: 校验包内容
         run: |
@@ -144,15 +151,17 @@ jobs:
             dotnet add package NanoHttp.Server --version ${{ steps.ver.outputs.version }}
             dotnet add package NanoHttp --version ${{ steps.ver.outputs.version }}
             dotnet add package NanoHttp.Mcp --version ${{ steps.ver.outputs.version }}
+            dotnet add package NanoHttp.OpcUa --version ${{ steps.ver.outputs.version }}
             ```
 
             ## 文档
 
             - [API 手册](https://github.com/cnefan31/nano-http/blob/main/docs/API.md)
             - [MCP 手册](https://github.com/cnefan31/nano-http/blob/main/docs/MCP.md)
+            - [OPC UA 手册](https://github.com/cnefan31/nano-http/blob/main/docs/OpcUa.md)
             - [变更记录](https://github.com/cnefan31/nano-http/blob/main/CHANGELOG.md)
             - [性能实测](https://github.com/cnefan31/nano-http/blob/main/docs/PERFORMANCE.md)
             - [安全策略](https://github.com/cnefan31/nano-http/blob/main/SECURITY.md)
             - [发布手册](https://github.com/cnefan31/nano-http/blob/main/docs/PUBLISHING.md)
 
-            包内也包含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md` 与 `docs/MCP.md`。
+            包内也包含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md`、`docs/MCP.md` 与 `docs/OpcUa.md`。

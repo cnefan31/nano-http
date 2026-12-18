@@ -1,5 +1,46 @@
 # 变更记录
 
+## 1.4.0（2026-12-19）
+
+新增 **`NanoHttp.OpcUa`**：基于 NanoHttp 传输层的 OPC UA 服务端库，零反射、NativeAOT。
+
+### 新增
+
+- **UA-TCP 二进制协议**（Part 6 §6.7.2）：帧头 `HEL`/`ACK`/`ERR`/`OPN`/`CLO`/`MSG` 解析与写出，
+  ChunkType、MessageSize 限额、连接级错误帧（`BadTcpMessageTypeInvalid` / `BadTcpMessageTooLarge`）。
+- **二进制编解码**：`OpcUaBinaryWriter` / `OpcUaBinaryReader`，覆盖 Boolean/整型/浮点/String/ByteString/
+  DateTime/Guid、NodeId（TwoByte/FourByte/Numeric/String）、ExpandedNodeId、QualifiedName、LocalizedText、
+  Variant（标量 + 同质数组）、DataValue、ExtensionObject、DiagnosticInfo。
+  解码器对每个长度字段做边界检查，非法输入抛 `OpcUaDecodeException`。
+- **服务**：`GetEndpoints`、`FindServers`、`OpenSecureChannel`（Issue/Renew）、`CloseSecureChannel`、
+  `CreateSession`、`ActivateSession`（匿名）、`CloseSession`、`Read`（批量 + 多属性）、
+  `Write`（仅 Value）、`Browse`（前/反向/双向 + 引用类型过滤）、`TranslateBrowsePathsToNodeIds`；
+  其余回 `ServiceFault` + `BadServiceUnsupported`。
+- **点位 API**：`OpcUaAddressSpace.AddObject` / `AddVariable` 注册，
+  `OpcUaServer.UpdateValue` 更新（线程安全），`FindByBrowseName` / `TryGetNode` / `GetChildren` 定位。
+  点位可标 `writable`，外部写只读点回 `BadNotWritable`、类型错回 `BadTypeMismatch`。
+- **标准地址空间**：RootFolder(84) → ObjectsFolder(85) → Server(2253) 与其
+  ServerArray / NamespaceArray / ServerStatus(StartTime|CurrentTime|State) / ServiceLevel；
+  `NamespaceArray = ["http://opcfoundation.org/UA/", ApplicationUri]`。
+- **传输复用 NanoHttp**：`OpcUaServerOptions.Transport`（`NanoHttp.NanoHttpOptions`）里
+  `NoDelay` / `Backlog` / `CreateBoundListenSocket` / `Logger` 与 `NanoHttpServer` 同语义。
+- **示例与测试**：`samples/NanoHttp.OpcUa.Sample`（`--port` / `--selftest` 16 项编码往返自测）、
+  `tests/NanoHttp.OpcUa.Tests`（70 项：编码往返、地址空间、真实 socket 的协议级端到端）。
+- **文档**：`docs/OpcUa.md`（服务矩阵、点位 API、地址空间、选项、协议说明、边界）。
+
+### 外部验证
+
+- **asyncua 2.2.0**（Python OPC UA 客户端）实测通过：`connect()` → `get_namespace_array()` →
+  `get_children()` → 读/写点位 → 只读点写回 `BadNotWritable`、类型错回 `BadTypeMismatch` →
+  `translate_browsepaths_to_nodeids`。
+- AOT 发布零 IL 警告。
+
+### 未做（诚实边界）
+
+- 无订阅（`CreateSubscription` / `CreateMonitoredItems` / `Publish`）、无事件、无历史数据、无 `Call`。
+- 只支持 `SecurityPolicy#None` / `MessageSecurityMode.None`（明文，内网/回环用）。
+- 不做 Chunk 重组（多块 `C` 帧按单块处理）。
+
 ## 1.3.0（2026-12-19）
 
 新增 **`NanoHttp.Mcp`**：基于 NanoHttp 的 MCP（Model Context Protocol）服务端库，零反射、NativeAOT。

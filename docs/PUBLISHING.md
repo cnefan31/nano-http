@@ -59,9 +59,10 @@ gh api repos/cnefan31/nano-http/environments --jq '.environments[].name'
 ```bash
 curl -sS -o /dev/null -w "%{http_code}\n" https://api.nuget.org/v3-flatcontainer/nanohttp/index.json        # 404
 curl -sS -o /dev/null -w "%{http_code}\n" https://api.nuget.org/v3-flatcontainer/nanohttp.server/index.json # 404
+curl -sS -o /dev/null -w "%{http_code}\n" https://api.nuget.org/v3-flatcontainer/nanohttp.opcua/index.json # 404
 ```
 
-三个包名均未被占用；该 Glob `Nano*` 覆盖 `NanoHttp`、`NanoHttp.Server` 与 `NanoHttp.Mcp`。
+四个包名均未被占用；该 Glob `Nano*` 覆盖 `NanoHttp`、`NanoHttp.Server`、`NanoHttp.Mcp` 与 `NanoHttp.OpcUa`。
 
 ## 二、发布流程
 
@@ -73,7 +74,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-tag 触发 `.github/workflows/release.yml`：还原 → 构建 → 测试 → 安全回归 → 打包两个包 →
+tag 触发 `.github/workflows/release.yml`：还原 → 构建 → 测试 → 安全回归 → 打包四个包 →
 OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 
 ### 版本号
@@ -88,8 +89,9 @@ OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 | `NanoHttp` | 核心传输与解析（Kestrel 移植） |
 | `NanoHttp.Server` | 服务端上层：路由/中间件/静态文件/JWT/WS/DI/日志/宿主 |
 | `NanoHttp.Mcp` | MCP 服务端：JSON-RPC 分发、tools/resources/prompts、stdio 与 Streamable HTTP 传输 |
+| `NanoHttp.OpcUa` | OPC UA 服务端：UA-TCP 二进制协议、点位注册/更新、外部读写与浏览 |
 
-包内均含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md`、`docs/MCP.md`。
+包内均含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md`、`docs/MCP.md`、`docs/OpcUa.md`。
 
 ### 发布后核对
 
@@ -98,4 +100,5 @@ OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp/index.json
 curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp.server/index.json
 curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp.mcp/index.json
+curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp.opcua/index.json
 ```

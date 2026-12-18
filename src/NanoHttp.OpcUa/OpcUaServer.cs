@@ -1,0 +1,339 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using NanoHttp.OpcUa.Encoding;
+using NanoHttp.OpcUa.Transport;
+
+namespace NanoHttp.OpcUa;
+
+/// <summary>
+/// OPC UA 服务端（基于 UA-TCP 二进制协议，SecurityPolicy None / MessageSecurityMode None）。
+/// <para>
+/// 支持：GetEndpoints、FindServers、OpenSecureChannel、CreateSession、ActivateSession、
+/// CloseSession、Read、Write、Browse、TranslateBrowsePathsToNodeIds、GetNamespaceArray 等
+/// 客户端常用服务。点位通过 <see cref="AddressSpace"/> 注册与更新。
+/// </para>
+/// </summary>
+public sealed class OpcUaServer : IAsyncDisposable
+{
+    private readonly OpcUaServerOptions _options;
+    private readonly Dictionary<uint, ChannelState> _channels = new();
+    private readonly Dictionary<OpcUaNodeId, SessionState> _sessions = new();
+    private readonly object _stateLock = new();
+    private readonly CancellationTokenSource _stopCts = new();
+    private Socket? _listener;
+    private Task? _acceptLoop;
+    private uint _nextChannelId = 1;
+    private uint _nextSessionId = 1;
+    private uint _nextTokenId = 1;
+    private long _connectionCount;
+    private DateTime _startTime = DateTime.UtcNow;
+
+    /// <summary>用选项构造。</summary>
+    public OpcUaServer(OpcUaServerOptions? options = null)
+    {
+        _options = options ?? new OpcUaServerOptions();
+        AddressSpace = new OpcUaAddressSpace(_options.ApplicationUri);
+    }
+
+    /// <summary>地址空间（注册点位 / 更新数据）。</summary>
+    public OpcUaAddressSpace AddressSpace { get; }
+
+    /// <summary>服务端选项。</summary>
+    public OpcUaServerOptions Options => _options;
+
+    /// <summary>实际监听端点的端口（启动后可读）。</summary>
+    public int BoundPort { get; private set; }
+
+    /// <summary>当前活跃连接数。</summary>
+    public long ConnectionCount => Interlocked.Read(ref _connectionCount);
+
+    /// <summary>当前活跃会话数。</summary>
+    public int SessionCount
+    {
+        get { lock (_stateLock) return _sessions.Count; }
+    }
+
+    /// <summary>启动监听（绑定地址与端口）。</summary>
+    public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        if (_listener is not null) throw new InvalidOperationException("服务已在运行。");
+
+        var endPoint = new IPEndPoint(_options.ListenAddress, _options.Port);
+        // 监听 socket 走 NanoHttp 的可替换工厂（与 Kestrel 的 CreateBoundListenSocket 同语义）：
+        // 返回 null 时回退默认实现。
+        Socket? custom = _options.Transport.CreateBoundListenSocket?.Invoke(endPoint);
+        Socket socket = custom ?? CreateDefaultListenSocket(endPoint);
+        socket.Listen(_options.Transport.Backlog);
+
+        _listener = socket;
+        BoundPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
+        _startTime = DateTime.UtcNow;
+        _acceptLoop = AcceptLoopAsync(socket, _stopCts.Token);
+        await Task.CompletedTask.ConfigureAwait(false);
+    }
+
+    /// <summary>默认监听 socket：设 NoDelay（IPv6 通配时开双栈）并 Bind，与 NanoHttp 的实现一致。</summary>
+    private Socket CreateDefaultListenSocket(IPEndPoint endPoint)
+    {
+        var socket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        if (_options.Transport.NoDelay) socket.NoDelay = true;
+        if (endPoint.AddressFamily == AddressFamily.InterNetworkV6 && endPoint.Address.Equals(IPAddress.IPv6Any))
+        {
+            socket.DualMode = true;
+        }
+        socket.Bind(endPoint);
+        return socket;
+    }
+
+    /// <summary>停止监听并关闭所有连接。</summary>
+    public async Task StopAsync()
+    {
+        if (_listener is null) return;
+        _stopCts.Cancel();
+        try { _listener.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+        _listener = null;
+
+        if (_acceptLoop is not null)
+        {
+            try { await _acceptLoop.ConfigureAwait(false); } catch (OperationCanceledException) { }
+            _acceptLoop = null;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        _stopCts.Dispose();
+    }
+
+    private async Task AcceptLoopAsync(Socket listener, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            Socket accepted;
+            try
+            {
+                accepted = await listener.AcceptAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested) break;
+                continue;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            if (ConnectionCount >= _options.MaxConcurrentConnections)
+            {
+                try { accepted.Close(); } catch (ObjectDisposedException) { }
+                continue;
+            }
+
+            if (_options.Transport.NoDelay)
+            {
+                try { accepted.NoDelay = true; } catch (SocketException) { }
+            }
+            _ = Task.Run(() => RunConnectionAsync(accepted, ct), CancellationToken.None);
+        }
+    }
+
+    private async Task RunConnectionAsync(Socket socket, CancellationToken ct)
+    {
+        Interlocked.Increment(ref _connectionCount);
+        using var stream = new NetworkStream(socket, ownsSocket: true);
+        var connection = new UaConnection(this, stream, ct);
+        try
+        {
+            await connection.RunAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        catch (SocketException) { }
+        finally
+        {
+            Interlocked.Decrement(ref _connectionCount);
+            connection.Cleanup();
+        }
+    }
+
+    // ============ 通道 / 会话状态 ============
+
+    internal sealed class ChannelState
+    {
+        public uint ChannelId { get; init; }
+        public uint TokenId { get; set; }
+        public DateTime CreatedAt { get; set; }
+        public uint RevisedLifetimeMs { get; set; }
+        public string EndpointUrl { get; set; } = string.Empty;
+    }
+
+    internal sealed class SessionState
+    {
+        public required OpcUaNodeId SessionId { get; init; }
+        public required OpcUaNodeId AuthenticationToken { get; init; }
+        public string? UserName { get; set; }
+        public bool Activated { get; set; }
+        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    }
+
+    internal ChannelState CreateChannel(string endpointUrl)
+    {
+        lock (_stateLock)
+        {
+            uint channelId = _nextChannelId++;
+            uint tokenId = _nextTokenId++;
+            uint lifetime = _options.SecureChannelLifetimeMilliseconds;
+            var channel = new ChannelState
+            {
+                ChannelId = channelId,
+                TokenId = tokenId,
+                CreatedAt = DateTime.UtcNow,
+                RevisedLifetimeMs = lifetime,
+                EndpointUrl = endpointUrl,
+            };
+            _channels[channelId] = channel;
+            return channel;
+        }
+    }
+
+    internal ChannelState? RenewChannel(uint channelId)
+    {
+        lock (_stateLock)
+        {
+            if (!_channels.TryGetValue(channelId, out ChannelState? channel)) return null;
+            channel.TokenId = _nextTokenId++;
+            channel.CreatedAt = DateTime.UtcNow;
+            channel.RevisedLifetimeMs = _options.SecureChannelLifetimeMilliseconds;
+            return channel;
+        }
+    }
+
+    internal ChannelState? GetChannel(uint channelId)
+    {
+        lock (_stateLock) return _channels.TryGetValue(channelId, out ChannelState? channel) ? channel : null;
+    }
+
+    internal void RemoveChannel(uint channelId)
+    {
+        lock (_stateLock) _channels.Remove(channelId);
+    }
+
+    internal SessionState CreateSession(string? userName)
+    {
+        lock (_stateLock)
+        {
+            uint id = _nextSessionId++;
+            var session = new SessionState
+            {
+                SessionId = OpcUaNodeId.Numeric(0, 1000 + id),
+                AuthenticationToken = OpcUaNodeId.Numeric(AppNameSpaceIndexPlaceholder, 2000 + id),
+                UserName = userName,
+            };
+            _sessions[session.AuthenticationToken] = session;
+            return session;
+        }
+    }
+
+    private const ushort AppNameSpaceIndexPlaceholder = OpcUaAddressSpace.AppNamespaceIndex;
+
+    internal SessionState? GetSession(OpcUaNodeId authenticationToken)
+    {
+        lock (_stateLock)
+        {
+            if (!_sessions.TryGetValue(authenticationToken, out SessionState? session)) return null;
+            session.UpdatedAt = DateTime.UtcNow;
+            return session;
+        }
+    }
+
+    internal void RemoveSession(OpcUaNodeId authenticationToken)
+    {
+        lock (_stateLock) _sessions.Remove(authenticationToken);
+    }
+
+    internal bool ValidateUser(string? userName, string? password)
+    {
+        if (string.IsNullOrEmpty(userName))
+        {
+            return _options.AllowAnonymous;
+        }
+        if (_options.UserName is null) return false;
+        return string.Equals(userName, _options.UserName, StringComparison.Ordinal)
+            && string.Equals(password ?? string.Empty, _options.Password ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    internal DateTime StartTime => _startTime;
+
+    // ============ 点位数据读写 ============
+
+    /// <summary>
+    /// 更新一个点位（按 <paramref name="nodeId"/> 或 BrowseName 定位）。
+    /// 返回 false 表示节点不存在或不是变量。
+    /// </summary>
+    public bool UpdateValue(OpcUaNodeId nodeId, object? value, DateTime? timestamp = null)
+    {
+        OpcUaNode? node = AddressSpace.TryGetNode(nodeId);
+        if (node is null || node.NodeClass != OpcUaNodeClass.Variable) return false;
+        OpcUaVariant variant = OpcUaVariant.Box(node.DataType, value);
+        return UpdateValue(nodeId, variant, timestamp);
+    }
+
+    /// <summary>更新一个点位（直接给 Variant）。</summary>
+    public bool UpdateValue(OpcUaNodeId nodeId, OpcUaVariant value, DateTime? timestamp = null)
+    {
+        OpcUaNode? node = AddressSpace.TryGetNode(nodeId);
+        if (node is null || node.NodeClass != OpcUaNodeClass.Variable) return false;
+        AddressSpace.SetValueInternal(node, value, timestamp ?? DateTime.UtcNow);
+        return true;
+    }
+
+    /// <summary>按 NamespaceArray 查找节点（按 BrowseName，在给定父下）。</summary>
+    public OpcUaNode? FindByBrowseName(OpcUaNodeId parent, string browseName)
+    {
+        foreach (OpcUaNode node in AddressSpace.GetChildren(parent))
+        {
+            if (string.Equals(node.BrowseName.Name, browseName, StringComparison.Ordinal)) return node;
+        }
+        return null;
+    }
+
+    /// <summary>更新 <c>ServerStatus.CurrentTime</c> 属性（每次读时调用）。</summary>
+    internal void RefreshCurrentTime()
+    {
+        OpcUaNode? node = AddressSpace.TryGetNode(OpcUaStandardNodes.ServerStatusCurrentTime);
+        if (node is not null)
+        {
+            AddressSpace.SetValueInternal(node, OpcUaVariant.FromDateTime(DateTime.UtcNow), DateTime.UtcNow);
+        }
+    }
+
+    /// <summary>起始时间（StartTime 属性）。</summary>
+    internal void RefreshStartTime()
+    {
+        OpcUaNode? node = AddressSpace.TryGetNode(OpcUaStandardNodes.ServerStatusStartTime);
+        if (node is not null)
+        {
+            AddressSpace.SetValueInternal(node, OpcUaVariant.FromDateTime(_startTime), _startTime);
+        }
+    }
+
+    // ============ 端点描述 ============
+
+    internal string BuildEndpointUrl()
+    {
+        string host = _options.AdvertisedHost ?? (_options.ListenAddress.Equals(IPAddress.Loopback)
+            ? "127.0.0.1"
+            : _options.ListenAddress.ToString());
+        int port = _options.AdvertisedPort ?? BoundPort;
+        return $"opc.tcp://{host}:{port}";
+    }
+}

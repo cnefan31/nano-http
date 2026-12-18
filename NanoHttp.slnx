@@ -2,14 +2,17 @@
   <Folder Name="/samples/">
     <Project Path="samples/NanoHttp.Sample/NanoHttp.Sample.csproj" />
     <Project Path="samples/NanoHttp.Mcp.Sample/NanoHttp.Mcp.Sample.csproj" />
+    <Project Path="samples/NanoHttp.OpcUa.Sample/NanoHttp.OpcUa.Sample.csproj" />
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/NanoHttp.Server/NanoHttp.Server.csproj" />
     <Project Path="src/NanoHttp/NanoHttp.csproj" />
     <Project Path="src/NanoHttp.Mcp/NanoHttp.Mcp.csproj" />
+    <Project Path="src/NanoHttp.OpcUa/NanoHttp.OpcUa.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/NanoHttp.Tests/NanoHttp.Tests.csproj" />
     <Project Path="tests/NanoHttp.Mcp.Tests/NanoHttp.Mcp.Tests.csproj" />
+    <Project Path="tests/NanoHttp.OpcUa.Tests/NanoHttp.OpcUa.Tests.csproj" />
   </Folder>
 </Solution>

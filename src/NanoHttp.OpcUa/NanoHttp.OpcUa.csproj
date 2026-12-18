@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <AssemblyName>NanoHttp.OpcUa</AssemblyName>
+    <RootNamespace>NanoHttp.OpcUa</RootNamespace>
+
+    <!-- NativeAOT：全库不使用反射 -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
+  </PropertyGroup>
+
+  <!-- ==================== NuGet 包元数据 ==================== -->
+  <PropertyGroup>
+    <PackageId>NanoHttp.OpcUa</PackageId>
+    <Version>1.4.0</Version>
+    <Authors>cnefan31</Authors>
+    <Company>cnefan31</Company>
+    <Product>NanoHttp.OpcUa</Product>
+    <Description>基于 NanoHttp 传输层的 OPC UA 服务端库：UA-TCP 二进制协议、SecurityPolicy None、点位注册与数据更新、外部客户端读写与浏览（GetEndpoints/CreateSession/ActivateSession/Read/Write/Browse/TranslateBrowsePaths），零反射、支持 NativeAOT。</Description>
+    <PackageTags>opcua;opc-ua;ua-tcp;industrial;scada;server;aot;nativeaot;iots</PackageTags>
+    <PackageProjectUrl>https://github.com/cnefan31/nano-http</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/cnefan31/nano-http.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <!-- 源码链接与符号：便于调试 -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+
+    <!-- 可重现构建 -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NanoHttp/NanoHttp.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+    <None Include="../../SECURITY.md" Pack="true" PackagePath="/" />
+    <None Include="../../NOTICE" Pack="true" PackagePath="/" />
+    <None Include="../../CHANGELOG.md" Pack="true" PackagePath="/" />
+    <None Include="../../docs/OpcUa.md" Pack="true" PackagePath="docs/" />
+  </ItemGroup>
+
+</Project>
