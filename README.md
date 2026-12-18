@@ -6,15 +6,19 @@
   不依赖 ASP.NET Core，不依赖 `HttpListener`。
 - **`NanoHttp.Server`**（服务端）：对外功能与 NanoServer 对齐 —— 路由、中间件管线、静态文件、JWT/Token 鉴权、
   CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger` 结构化日志、通用主机集成。
+- **`NanoHttp.Mcp`**（MCP 服务端）：Model Context Protocol 服务端库 —— JSON-RPC 2.0 分发、
+  tools / resources / prompts 注册、stdio 与 Streamable HTTP 传输、双时代协议
+  （握手 `2024-11-05`…`2025-11-25` + 无状态信封 `2026-07-28`），零反射、NativeAOT。
 
 ## 安装
 
 ```bash
 dotnet add package NanoHttp.Server
 dotnet add package NanoHttp
+dotnet add package NanoHttp.Mcp
 ```
 
-两个包均已发布到 nuget.org，当前版本 `1.2.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）。
+三个包均已发布到 nuget.org，当前版本 `1.3.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 结构
 
@@ -30,8 +34,13 @@ nanohttp/
 ├─ src/NanoHttp.Server/      NanoHttp.Server（namespace NanoHttp.Server）
 │  ├─ NanoWebServer.cs       路由 / 中间件 / CORS / 鉴权 / 静态文件 / DI 作用域 / 访问日志
 │  ├─ Routing/ Middleware/ Security/ WebSockets/ Logging/ Hosting/ Http/
+├─ src/NanoHttp.Mcp/         NanoHttp.Mcp（namespace NanoHttp.Mcp）
+│  ├─ McpServer.cs           JSON-RPC 分发 / 双时代协议 / tools·resources·prompts
+│  ├─ Transport/             McpStdioTransport / McpHttpTransport（Streamable HTTP）
 ├─ samples/NanoHttp.Sample/  示例 + 可视化测试台（通用主机模式 + 独立模式）
+├─ samples/NanoHttp.Mcp.Sample/  MCP 示例（stdio / --http / --selftest）
 ├─ tests/NanoHttp.Tests/     解析器语料 + 真实 socket 端到端测试
+├─ tests/NanoHttp.Mcp.Tests/ MCP 协议与传输测试（22 项）
 ├─ tools/security-test.sh    25 项安全回归脚本
 ├─ tools/bench.sh            分路径压测（多轮中位数）
 ├─ tools/bench-ab.sh         JIT vs NativeAOT 对照
@@ -39,6 +48,7 @@ nanohttp/
 ├─ tools/alloc-probe/        每请求分配字节数测量
 ├─ tools/soak.py             长时稳定性压测（每秒采样内存/GC/线程/CPU）
 ├─ docs/API.md               API 手册（含与 NanoServer 差异表）
+├─ docs/MCP.md               NanoHttp.Mcp 手册（协议矩阵 / 双时代 / 传输 / 错误码）
 ├─ docs/PERFORMANCE.md       四轮性能实测与优化依据
 ├─ CHANGELOG.md              版本变更记录
 ├─ SECURITY.md               安全策略与上游跟踪 SOP

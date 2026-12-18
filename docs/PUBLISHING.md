@@ -61,7 +61,7 @@ curl -sS -o /dev/null -w "%{http_code}\n" https://api.nuget.org/v3-flatcontainer
 curl -sS -o /dev/null -w "%{http_code}\n" https://api.nuget.org/v3-flatcontainer/nanohttp.server/index.json # 404
 ```
 
-两个包名均未被占用；该 Glob `Nano*` 覆盖 `NanoHttp` 与 `NanoHttp.Server`。
+三个包名均未被占用；该 Glob `Nano*` 覆盖 `NanoHttp`、`NanoHttp.Server` 与 `NanoHttp.Mcp`。
 
 ## 二、发布流程
 
@@ -87,8 +87,9 @@ OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 |---|---|
 | `NanoHttp` | 核心传输与解析（Kestrel 移植） |
 | `NanoHttp.Server` | 服务端上层：路由/中间件/静态文件/JWT/WS/DI/日志/宿主 |
+| `NanoHttp.Mcp` | MCP 服务端：JSON-RPC 分发、tools/resources/prompts、stdio 与 Streamable HTTP 传输 |
 
-包内均含 `README.md`、`LICENSE`、`NOTICE`、`docs/API.md`。
+包内均含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md`、`docs/MCP.md`。
 
 ### 发布后核对
 
@@ -96,4 +97,5 @@ OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 # 索引有延迟，通常 5–6 分钟
 curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp/index.json
 curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp.server/index.json
+curl -sS https://api.nuget.org/v3-flatcontainer/nanohttp.mcp/index.json
 ```

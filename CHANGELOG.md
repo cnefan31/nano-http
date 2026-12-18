@@ -1,5 +1,38 @@
 # 变更记录
 
+## 1.3.0（2026-12-19）
+
+新增 **`NanoHttp.Mcp`**：基于 NanoHttp 的 MCP（Model Context Protocol）服务端库，零反射、NativeAOT。
+
+### 新增
+
+- **JSON-RPC 2.0**：请求/通知/响应分类、错误码、通知写出全部手写 `Utf8JsonWriter`（无反射）。
+- **MCP 核心**：`McpServer` 注册与分发——
+  `tools/list` / `tools/call`、`resources/list` / `resources/read` / `resources/templates/list`、
+  `prompts/list` / `prompts/get`、`initialize` / `notifications/initialized` / `ping` /
+  `logging/setLevel` / `resources/subscribe|unsubscribe` / `server/discover` / `subscriptions/listen`。
+  可缓存结果带 `ttlMs` + `cacheScope`，现代协议结果带 `resultType` + `serverInfo` `_meta`。
+- **双时代协议**：握手时代（2024-11-05 ～ 2025-11-25，`initialize` 协商 + 会话）与
+  无状态信封时代（2026-07-28，每请求 `_meta` + `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 三头校验）。
+  错误码按时代区分：资源不存在握手时代 `-32002`、2026-07-28 起 `-32602`。
+- **传输**：`McpStdioTransport`（换行 JSON，日志走 stderr）与
+  `McpHttpTransport`（Streamable HTTP：`POST /mcp` 为 JSON 或 SSE，`GET` 为 SSE 通知流，`DELETE` 结束会话；
+  Origin 校验、CSPRNG 会话 ID、会话超时回收）。
+- **通知**：`notifications/progress`（仅当请求带 `progressToken`）、`notifications/message`（受日志阈值约束）、
+  四种列表/资源变化广播，以及 `subscriptions/listen` 长连接订阅流（过滤器 + ack + 优雅结束）。
+- **工具结果**：`content` 支持 text / image / audio / resource_link / 嵌入式 resource，
+  外加 `structuredContent` 与 `isError`；工具注释（readOnly/destructive/idempotent/openWorld）。
+- **示例与测试**：`samples/NanoHttp.Mcp.Sample`（stdio / `--http` / `--selftest` 21 项自测）、
+  `tests/NanoHttp.Mcp.Tests`（22 项，含 HTTP 传输、会话、Origin、错误码、订阅流）。
+- **文档**：`docs/MCP.md`（能力矩阵、双时代协议、传输、错误码、边界）。
+
+### 外部验证
+
+- 官方 python `mcp` SDK 1.26.0 实测：stdio 与 Streamable HTTP 的 `initialize` / `tools` / `resources` /
+  `prompts` / `templates` 全通。
+- 官方 python `mcp` SDK 2.3.0 实测：`server/discover` → 2026-07-28 无状态信封 → `tools/call` 全通（stdio 与 HTTP 两条传输）。
+- AOT 发布（`-r osx-arm64`）零 IL 警告。
+
 ## 1.2.0（2026-12-15）
 
 > 说明：本批修复原计划以 1.1.1 发布（审阅报告的 P0 建议），实际**从未发布过 1.1.1**，

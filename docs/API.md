@@ -116,3 +116,10 @@ ALPN 固定只宣告 `http/1.1`。
 | Host 校验 | 平台 | 强制：缺失/重复/非法一律 400 |
 | 传输编码 | 平台 | 强制：末编码须 chunked；TE+CL 时 CL 移到 `X-Content-Length` |
 | 路径解码 | 上层做 | 解析层做（`PathDecoder`） |
+
+
+---
+
+## 相关包
+
+- **`NanoHttp.Mcp`**：基于本库的 MCP（Model Context Protocol）服务端。见 [docs/MCP.md](MCP.md)。

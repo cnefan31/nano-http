@@ -43,10 +43,17 @@ jobs:
       - name: 单元与端到端测试
         run: dotnet test tests/NanoHttp.Tests/NanoHttp.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
+      - name: MCP 测试
+        run: dotnet test tests/NanoHttp.Mcp.Tests/NanoHttp.Mcp.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: MCP 协议自测
+        run: dotnet samples/NanoHttp.Mcp.Sample/bin/Release/net10.0/nanohttp-mcp-sample.dll --selftest
+
       - name: 打包
         run: |
           dotnet pack src/NanoHttp/NanoHttp.csproj -c Release --no-build -o artifacts
           dotnet pack src/NanoHttp.Server/NanoHttp.Server.csproj -c Release --no-build -o artifacts
+          dotnet pack src/NanoHttp.Mcp/NanoHttp.Mcp.csproj -c Release --no-build -o artifacts
 
       - name: 校验包内容
         run: |
