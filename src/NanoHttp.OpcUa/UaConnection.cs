@@ -20,6 +20,9 @@ internal sealed class UaConnection
 
     private OpcUaServer.ChannelState? _channel;
 
+    /// <summary>是否已完成 HEL 握手（决定用握手超时还是空闲超时）。</summary>
+    private bool _helloReceived;
+
     /// <summary>本连接当前绑定的会话（服务处理器读写）。</summary>
     internal OpcUaServer.SessionState? Session { get; set; }
 
@@ -176,8 +179,7 @@ internal sealed class UaConnection
         // 先凑够 8 字节头
         while (_bufferCount < 8)
         {
-            int read = await _stream.ReadAsync(
-                _buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
+            int read = await ReadWithTimeoutAsync(_buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount)).ConfigureAwait(false);
             if (read == 0) return false;
             _bufferCount += read;
         }
@@ -203,7 +205,7 @@ internal sealed class UaConnection
             Array.Copy(_buffer, bigger, _bufferCount);
             while (_bufferCount < size)
             {
-                int read = await _stream.ReadAsync(bigger.AsMemory(_bufferCount, size - _bufferCount), _ct).ConfigureAwait(false);
+                int read = await ReadWithTimeoutAsync(bigger.AsMemory(_bufferCount, size - _bufferCount)).ConfigureAwait(false);
                 if (read == 0) return false;
                 _bufferCount += read;
             }
@@ -217,8 +219,7 @@ internal sealed class UaConnection
 
         while (_bufferCount < size)
         {
-            int read = await _stream.ReadAsync(
-                _buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
+            int read = await ReadWithTimeoutAsync(_buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount)).ConfigureAwait(false);
             if (read == 0) return false;
             _bufferCount += read;
         }
@@ -235,6 +236,33 @@ internal sealed class UaConnection
         }
         _bufferCount = leftover;
         return true;
+    }
+
+    /// <summary>
+    /// 带超时的单次读取：未收到 HEL 用 <c>HandshakeTimeoutMilliseconds</c>，收到之后用
+    /// <c>IdleTimeoutMilliseconds</c>（0 = 不设超时）。超时返回 0，调用方按「连接结束」处理。
+    /// </summary>
+    private async ValueTask<int> ReadWithTimeoutAsync(Memory<byte> buffer)
+    {
+        int timeoutMs = _helloReceived
+            ? _server.Options.IdleTimeoutMilliseconds
+            : _server.Options.HandshakeTimeoutMilliseconds;
+        if (timeoutMs <= 0)
+        {
+            return await _stream.ReadAsync(buffer, _ct).ConfigureAwait(false);
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_ct);
+        timeoutCts.CancelAfter(timeoutMs);
+        try
+        {
+            return await _stream.ReadAsync(buffer, timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!_ct.IsCancellationRequested)
+        {
+            // 超时：静默关闭（对端已失联，回 ERR 也写不出去）。
+            return 0;
+        }
     }
 
     // ============ HEL / ACK ============
@@ -254,6 +282,8 @@ internal sealed class UaConnection
             await WriteErrorAsync(OpcUaStatusCodes.BadProtocolVersionUnsupported, "仅支持 UA-TCP 协议版本 0").ConfigureAwait(false);
             return;
         }
+
+        _helloReceived = true;
 
         // 记住对端能力（用于分块发送）。
         if (receiveBufferSize > 0)

@@ -148,11 +148,14 @@ server.ValueWrittenByClient += (nodeId, value) =>
 | `SessionTimeoutMilliseconds` | 3,600,000 | 会话超时；超时由订阅引擎每 25 ms 扫一次并回收 |
 | `SecureChannelLifetimeMilliseconds` | 3,600,000 | 通道令牌生命周期；过期后请求回 `BadSecureChannelTokenUnknown`，需 OPN Renew |
 | `MaxMessageSize` | 4 MB | 超过的帧回 ERR `BadTcpMessageTooLarge` 并断开 |
-| `MaxConcurrentConnections` | 256 | 超出直接关闭新连接 |
+| `MaxConcurrentConnections` | 256 | 超出直接关闭新连接（配合 `HandshakeTimeoutMilliseconds` 防空连接占满） |
 | `MaxOperationsPerRequest` | 1000 | 单请求 `NodesToRead` / `NodesToWrite` / `Browse` 项数上限 → `BadTooManyOperations` |
 | `MaxSubscriptionsPerSession` | 64 | 超出 → `BadTooManySubscriptions` |
 | `MaxMonitoredItemsPerSubscription` | 1000 | 超出 → `BadTooManyMonitoredItems` |
 | `MaxChunkSize` | 65536 | 发送分块上限（会与对端 `ReceiveBufferSize` 取小） |
+| `MaxSessions` | 256 | 服务端活跃会话总数上限；超出 → `BadTooManySessions`（同连接重复 `CreateSession` 会先摘旧会话） |
+| `HandshakeTimeoutMilliseconds` | 30,000 | 建连后没收到 HEL 就关闭（0 = 不设超时） |
+| `IdleTimeoutMilliseconds` | 0（关） | 已握手的连接空闲超时，0 = 不设；面向不可信网络建议 300000 |
 | `MaxPendingPublishRequests` | 64 | 单会话挂起的 Publish 请求上限；超出 → `BadTooManyPublishRequests`（防只在发不消费） |
 | `MaxContinuationPointsPerConnection` | 64 | 单连接 Browse 续传点上限；超出 → `BadNoContinuationPoints` |
 | `PreviousTokenWindowMilliseconds` | 300,000 | 续期后旧 TokenId（`PreviousTokenId`）的额外可用窗口；此后旧令牌失效 |
@@ -341,12 +344,12 @@ AOT 二进制 `--selftest` 20/20（与 JIT 相同）。
 dotnet run --project samples/NanoHttp.OpcUa.Sample                  # 监听 opc.tcp://127.0.0.1:4840
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4841
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest    # 20 项编码往返自测
-dotnet test tests/NanoHttp.OpcUa.Tests                              # 142 项
+dotnet test tests/NanoHttp.OpcUa.Tests                              # 146 项
 ```
 
 测试覆盖：编码往返（全部标量/数组类型、错误输入）、地址空间、真实 socket 协议级端到端、
 订阅（数据变化 / 保活 / Republish）、分页、认证、限额、并发（8 客户端 × 20 次读、并发写读、
-Publish 与读不交错）。覆盖率：`dotnet test --collect:"XPlat Code Coverage"` → 行 **90.6%** / 分支 **75.9%**。
+Publish 与读不交错）。覆盖率：`dotnet test --collect:"XPlat Code Coverage"` → 行 **90.7%** / 分支 **76.1%**。
 
 ---
 

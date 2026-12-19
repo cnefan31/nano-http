@@ -64,6 +64,30 @@ public sealed class OpcUaServerOptions
     /// <summary>最大并发连接数。</summary>
     public int MaxConcurrentConnections { get; set; } = 256;
 
+    /// <summary>
+    /// 握手超时（毫秒，默认 30 000）：连接建立后在此时间内没收完第一帧（HEL）就关闭。
+    /// 此前没有读超时：两条只建连不发字节的连接就能占满 <see cref="MaxConcurrentConnections"/>，
+    /// 且永不释放（slowloris 式的资源占位）。
+    /// </summary>
+    public int HandshakeTimeoutMilliseconds { get; set; } = 30_000;
+
+    /// <summary>
+    /// 空闲超时（毫秒，默认 0 = 关闭）：已握手的连接在此时间内没有任何字节到达就关闭。
+    /// <para>
+    /// 默认关闭，因为 OPC UA 客户端在「只建会话不订阅、偶尔读一次」时本来就可能静默很久
+    /// （<see cref="SessionTimeoutMilliseconds"/> 默认 1 小时），自动断连会让这类客户端莫名失联。
+    /// 面向不可信网络时建议设为 300000（5 分钟）配合 <see cref="MaxConcurrentConnections"/> 限流。
+    /// </para>
+    /// </summary>
+    public int IdleTimeoutMilliseconds { get; set; }
+
+    /// <summary>
+    /// 服务端允许的活跃会话总数上限（默认 256）。超过后 <c>CreateSession</c> 回
+    /// <c>BadTooManySessions</c>。此前会话表完全没有上限：一条匿名连接每秒可建上万会话
+    /// （实测 17610/s、约 383 B/个），不设限就是内存放大。
+    /// </summary>
+    public int MaxSessions { get; set; } = 256;
+
     /// <summary>单个 Read/Write/Browse 请求里允许的最大操作数。</summary>
     public int MaxOperationsPerRequest { get; set; } = 1000;
 

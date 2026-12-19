@@ -155,7 +155,8 @@ transport.Map(web);
 
 - **Origin 校验**：`Origin` 存在且不是同机（`localhost` / `127.0.0.1` / `::1`）或不在 `AllowedOrigins` → `403`。
 - **默认 `127.0.0.1`**（见 `NanoWebServer` 默认绑定），不暴露公网。
-- **会话 ID** 为 16 字节 CSPRNG 的 hex（32 字符），空闲 `SessionIdleTimeout`（默认 30 分钟）后回收。
+- **会话 ID** 为 16 字节 CSPRNG 的 hex（32 字符），空闲 `SessionIdleTimeout`（默认 30 分钟）后回收；
+  会话表上限 `MaxSessions`（默认 1024），满则先清过期、再淘汰最久未用。
 
 ## 示例
 
@@ -180,7 +181,7 @@ dotnet run -- --selftest                    # 进程内协议自测（21 项）
 
 | 验证项 | 结果 |
 |---|---|
-| `tests/NanoHttp.Mcp.Tests` | **33 / 33** 通过（HTTP 传输、会话、Origin、错误码、订阅流、分页、日志阈值、stdio） |
+| `tests/NanoHttp.Mcp.Tests` | **34 / 34** 通过（HTTP 传输、会话、Origin、错误码、订阅流、分页、日志阈值、stdio） |
 | `samples/NanoHttp.Mcp.Sample --selftest` | **21 / 21** 通过（进程内 stdio 自测） |
 | 官方 python `mcp` 1.26.0（stdio） | `initialize` / `tools` / `resources` / `prompts` / `templates` 全通 |
 | 官方 python `mcp` 1.26.0（Streamable HTTP） | 同上全通 |

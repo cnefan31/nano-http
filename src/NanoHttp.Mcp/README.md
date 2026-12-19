@@ -176,6 +176,7 @@ var transport = new McpHttpTransport(server, new McpHttpOptions
     EnableSessions = true,            // 握手时代会话（Mcp-Session-Id）
     RequireSessionId = false,
     SessionIdleTimeout = TimeSpan.FromMinutes(30),
+    MaxSessions = 1024,               // 会话表上限（EnableSessions 时）：满则先清过期，再淘汰最久未用
     MaxRequestBodyBytes = 4 * 1024 * 1024,
     AlwaysSse = false,                // 无通知回 application/json，有通知/订阅流回 SSE
     EnableSubscriptions = true,       // subscriptions/listen 长连接流
@@ -192,7 +193,8 @@ transport.Map(web);   // 挂到 NanoWebServer
 | `DELETE /mcp` | 客户端显式结束会话（`EnableDelete`） |
 
 2026-07-28 需要三个请求头：`MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name`（由传输校验，
-体现在 `McpRequestOptions.ValidateHeaders`）。`Mcp-Session-Id` 用 CSPRNG 16 字节 hex 签发。
+体现在 `McpRequestOptions.ValidateHeaders`）。`Mcp-Session-Id` 用 CSPRNG 16 字节 hex 签发；
+会话表有上限（`MaxSessions`，默认 1024，满则淘汰最久未用）——否则反复 `initialize` 就能堆内存。
 
 ---
 
@@ -245,7 +247,7 @@ HTTP 还要 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 三头；`server/
 dotnet run --project samples/NanoHttp.Mcp.Sample              # stdio（默认）
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --http 8092   # Streamable HTTP：POST /mcp
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --selftest    # 21 项自测
-dotnet test tests/NanoHttp.Mcp.Tests                          # 33 项
+dotnet test tests/NanoHttp.Mcp.Tests                          # 34 项
 ```
 
 ---

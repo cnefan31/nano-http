@@ -324,6 +324,47 @@ public class HttpTransportTests
     }
 
     [Fact]
+    public async Task SessionTableIsCappedWithLruEviction()
+    {
+        await using TestHost host = await TestHost.StartAsync(BuildServer(),
+            o => { o.EnableSessions = true; o.MaxSessions = 2; });
+
+        async Task<string> InitAsync()
+        {
+            using var client = new HttpClient();
+            using var request = new HttpRequestMessage(HttpMethod.Post, host.EndpointUrl)
+            {
+                Content = Json("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}"""),
+            };
+            request.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream");
+            using HttpResponseMessage response = await client.SendAsync(request);
+            Assert.Equal(200, (int)response.StatusCode);
+            return response.Headers.GetValues(McpProtocol.HeaderSessionId).First();
+        }
+
+        string first = await InitAsync();
+        await Task.Delay(5);
+        string second = await InitAsync();
+        await Task.Delay(5);
+        string third = await InitAsync();
+
+        Assert.Equal(2, host.Transport.SessionCount);
+
+        // 最久未用的第一条被淘汰（再带它 → 404）；刚签发的第三条仍有效。
+        (int staleStatus, _, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""",
+            (McpProtocol.HeaderSessionId, first));
+        Assert.Equal(404, staleStatus);
+
+        (int freshStatus, _, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}""",
+            (McpProtocol.HeaderSessionId, third));
+        Assert.Equal(200, freshStatus);
+
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
     public async Task BatchRequestIsRejected()
     {
         await using TestHost host = await TestHost.StartAsync(BuildServer());

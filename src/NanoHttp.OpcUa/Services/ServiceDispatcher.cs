@@ -247,7 +247,19 @@ internal sealed class ServiceDispatcher
         double requestedTimeout = reader.ReadDouble();
         reader.ReadUInt32();                      // MaxResponseMessageSize
 
-        OpcUaServer.SessionState session = _server.CreateSession(null);
+        // 同一连接重复 CreateSession：旧会话先移除，否则旧会话留在 _sessions 里永不回收
+        // （实测一条匿名连接 0.3s 可堆 5283 个会话、约 383 B/个）。
+        if (Session is not null)
+        {
+            DropCurrentSession();
+            Session = null;
+        }
+
+        OpcUaServer.SessionState? session = _server.CreateSession(null);
+        if (session is null)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManySessions);
+        }
         Session = session;
 
         double configured = _server.Options.SessionTimeoutMilliseconds;
@@ -344,20 +356,24 @@ internal sealed class ServiceDispatcher
         return output.WrittenSpan.ToArray();
     }
 
+    /// <summary>把本连接的当前会话从服务端会话表里摘掉（含订阅清理）。</summary>
+    private void DropCurrentSession()
+    {
+        if (Session is null) return;
+        foreach (OpcUaSubscription sub in Session.Subscriptions) sub.Deleted = true;
+        Session.Subscriptions.Clear();
+        Session.PendingPublishes.Clear();
+        Session.Connection = null;
+        _server.RemoveSession(Session.AuthenticationToken);
+    }
+
     private byte[] HandleCloseSession(ReadOnlySpan<byte> body)
     {
         var reader = new OpcUaBinaryReader(body);
         RequestHeaderInfo header = ReadRequestHeader(ref reader);
         reader.ReadBoolean();             // DeleteSubscriptions
 
-        if (Session is not null)
-        {
-            foreach (OpcUaSubscription sub in Session.Subscriptions) sub.Deleted = true;
-            Session.Subscriptions.Clear();
-            Session.PendingPublishes.Clear();
-            Session.Connection = null;
-            _server.RemoveSession(Session.AuthenticationToken);
-        }
+        DropCurrentSession();
         Session = null;
 
         var output = new ArrayBufferWriter<byte>(32);

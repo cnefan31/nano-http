@@ -23,6 +23,13 @@ public sealed class McpHttpOptions
     /// <summary>会话空闲过期时间。默认 30 分钟。</summary>
     public TimeSpan SessionIdleTimeout { get; set; } = TimeSpan.FromMinutes(30);
 
+    /// <summary>
+    /// 会话表上限（默认 1024）。仅在 <see cref="EnableSessions"/> 为 true 时生效。
+    /// 到达上限后先清过期，仍满则淘汰最久未用的会话——否则每次 initialize 都新增一条，
+    /// 只发 initialize 不复用会话就能把内存堆起来。
+    /// </summary>
+    public int MaxSessions { get; set; } = 1024;
+
     /// <summary>单个请求体上限（字节）。默认 4 MB。</summary>
     public int MaxRequestBodyBytes { get; set; } = 4 * 1024 * 1024;
 

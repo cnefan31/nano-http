@@ -394,6 +394,23 @@ public sealed class McpHttpTransport
         lock (_sessionsLock)
         {
             PruneExpiredSessions();
+
+            if (_options.MaxSessions > 0 && _sessions.Count >= _options.MaxSessions)
+            {
+                // 淘汰最久未用的一条（会话状态本就只在内存里，客户端会重新 initialize）。
+                string? oldestKey = null;
+                DateTimeOffset oldestSeen = DateTimeOffset.MaxValue;
+                foreach (KeyValuePair<string, SessionEntry> pair in _sessions)
+                {
+                    if (pair.Value.LastSeen < oldestSeen)
+                    {
+                        oldestSeen = pair.Value.LastSeen;
+                        oldestKey = pair.Key;
+                    }
+                }
+                if (oldestKey is not null) _sessions.Remove(oldestKey);
+            }
+
             _sessions[id] = new SessionEntry { State = state };
         }
         return id;

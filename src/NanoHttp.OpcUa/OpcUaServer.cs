@@ -296,10 +296,13 @@ public sealed class OpcUaServer : IAsyncDisposable
         lock (_stateLock) _channels.Remove(channelId);
     }
 
-    internal SessionState CreateSession(string? userName)
+    /// <summary>创建会话；会话表已满（<see cref="OpcUaServerOptions.MaxSessions"/>）时返回 null。</summary>
+    internal SessionState? CreateSession(string? userName)
     {
         lock (_stateLock)
         {
+            if (_options.MaxSessions > 0 && _sessions.Count >= _options.MaxSessions) return null;
+
             uint id = _nextSessionId++;
             var session = new SessionState
             {

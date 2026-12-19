@@ -891,6 +891,93 @@ public class ProductionTests : IAsyncLifetime
             await client.SendRequestAsync(631, BuildRead(token, 60, _temperatureId)));
     }
 
+    [Fact]
+    public async Task RepeatedCreateSessionOnOneConnectionReplacesOldSession()
+    {
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(_port);
+        for (int i = 0; i < 5; i++)
+        {
+            (uint typeId, _) = await client.SendRequestAsync(461, BuildCreateSession());
+            Assert.Equal(464u, typeId);
+        }
+
+        // 旧会话必须先摘掉：否则 _sessions 随 CreateSession 次数无界增长。
+        Assert.Equal(1, _server.SessionCount);
+    }
+
+    [Fact]
+    public async Task SessionCreationIsCapped()
+    {
+        var options = new OpcUaServerOptions { Port = 0, MaxSessions = 3 };
+        await using var server = new OpcUaServer(options);
+        server.AddressSpace.AddObject("P");
+        await server.StartAsync();
+
+        // 用 3 条连接各建 1 个会话，第 4 条应被拒。
+        var clients = new List<MiniUaClient>();
+        try
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                MiniUaClient c = await MiniUaClient.ConnectAsync(server.BoundPort);
+                clients.Add(c);
+                (uint t, _) = await c.SendRequestAsync(461, BuildCreateSession());
+                Assert.Equal(464u, t);
+            }
+            Assert.Equal(3, server.SessionCount);
+
+            await using MiniUaClient extra = await MiniUaClient.ConnectAsync(server.BoundPort);
+            (uint faultType, byte[] response) = await extra.SendRequestAsync(461, BuildCreateSession());
+            Assert.Equal(397u, faultType);   // ServiceFault
+            var reader = new OpcUaBinaryReader(response.AsSpan());
+            Assert.Equal(OpcUaStatusCodes.BadTooManySessions, MiniUaClient.SkipResponseHeader(ref reader));
+        }
+        finally
+        {
+            foreach (MiniUaClient c in clients) await c.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SilentConnectionIsDroppedAfterHandshakeTimeout()
+    {
+        var options = new OpcUaServerOptions
+        {
+            Port = 0,
+            HandshakeTimeoutMilliseconds = 150,
+            MaxConcurrentConnections = 2,
+        };
+        await using var server = new OpcUaServer(options);
+        await server.StartAsync();
+
+        using var tcp = new System.Net.Sockets.TcpClient();
+        await tcp.ConnectAsync("127.0.0.1", server.BoundPort);
+        await Task.Delay(600);
+
+        // 未发 HEL 的连接超时后必须被回收，否则两条空连接就能占满连接槽。
+        Assert.Equal(0, server.ConnectionCount);
+    }
+
+    [Fact]
+    public async Task IdleConnectionIsDroppedAfterIdleTimeout()
+    {
+        var options = new OpcUaServerOptions { Port = 0, IdleTimeoutMilliseconds = 200 };
+        await using var server = new OpcUaServer(options);
+        server.AddressSpace.AddObject("P");
+        await server.StartAsync();
+
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(server.BoundPort);
+        OpcUaNodeId token = await ActivateAsync(client);
+        Assert.Equal(1, server.ConnectionCount);
+
+        await Task.Delay(600);
+
+        Assert.Equal(0, server.ConnectionCount);
+        // 连接已被服务端关闭：再发请求会读到 EOF（IOException）。
+        await Assert.ThrowsAnyAsync<Exception>(async () =>
+            await client.SendRequestAsync(631, BuildRead(token, 62, _temperatureId)));
+    }
+
     /// <summary>把日志行收进列表的极简 ILogger。</summary>
     private sealed class CapturingLogger(List<string> lines) : Microsoft.Extensions.Logging.ILogger
     {

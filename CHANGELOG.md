@@ -42,9 +42,18 @@
   此前"直到下一次 Renew"= 重放窗口无界。
 - **用户名认证明文告警**：`UserName` 非空时启动打一条 Warning（SecurityPolicy None 下口令明文传输）。
 - 新增状态码常量：`BadTooManyPublishRequests`(0x80780000)、`BadNoContinuationPoints`(0x804B0000)、
-  `BadSecureChannelTokenUnknown`(0x80870000)。
-- 测试 137 → 142（挂起队列上限、续传点上限、令牌过期、明文告警、未知令牌 5 项）。
-- 覆盖率：行 90.6% / 分支 75.9%（加固前 90.9% / 76.2%——新增分支的防御路径多数是命中不了的失败路径）。
+  `BadSecureChannelTokenUnknown`(0x80870000)、`BadTooManySessions`(0x80560000)。
+- **会话表上限** `MaxSessions`（默认 256）：此前 `_sessions` 完全没有上限——实测一条匿名连接
+  0.3 秒能建 5283 个会话（17610/s）、约 383 B/个，不设限就是内存放大。
+- **同连接重复 `CreateSession` 先摘旧会话**：此前新会话覆盖 `Session` 字段但旧会话留在 `_sessions`
+  里永不回收（5 次 CreateSession → SessionCount=5）。
+- **握手超时** `HandshakeTimeoutMilliseconds`（默认 30 s）：建连后没收到 HEL 就关闭。
+- **空闲超时** `IdleTimeoutMilliseconds`（默认 0 = 关）：此前完全没读超时，两条只建连不发字节的
+  连接就能占满 `MaxConcurrentConnections` 且永不释放；默认关闭是怕误伤「只建会话偶尔读一次」的
+  OPC UA 客户端（他们的 SessionTimeout 默认 1 小时），面向不可信网络建议设 300000。
+- **MCP 会话表上限** `McpHttpOptions.MaxSessions`（默认 1024，满则淘汰最久未用）。
+- 测试 137 → 146（挂起队列上限、续传点上限、令牌过期、明文告警、未知令牌、会话上限、握手/空闲超时）；MCP 33 → 34。
+- 覆盖率：行 90.7% / 分支 76.1%（加固前 90.9% / 76.2%）。
 
 ### 文档
 

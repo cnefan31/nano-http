@@ -198,6 +198,9 @@ public static class OpcUaStatusCodes
     /// <summary>BadTooManyMonitoredItems。</summary>
     public const uint BadTooManyMonitoredItems = 0x80DB0000;
 
+    /// <summary>BadTooManySessions（服务端会话数已到上限）。</summary>
+    public const uint BadTooManySessions = 0x80560000;
+
     /// <summary>BadTooManyPublishRequests（挂起的 Publish 请求已到上限）。</summary>
     public const uint BadTooManyPublishRequests = 0x80780000;
 
