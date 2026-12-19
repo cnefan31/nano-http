@@ -17,7 +17,7 @@
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp --version 1.4.1
+dotnet add package NanoHttp --version 1.4.2
 ```
 
 | 依赖 | 版本 | 用途 |

@@ -13,13 +13,13 @@
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.Mcp --version 1.4.1
+dotnet add package NanoHttp.Mcp --version 1.4.2
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp.Server` | 1.4.1（传递） | `McpHttpTransport` 需要 `NanoWebServer` 的 HTTP 端点 |
-| `NanoHttp` | 1.4.1（传递） | 传输层 |
+| `NanoHttp.Server` | 1.4.2（传递） | `McpHttpTransport` 需要 `NanoWebServer` 的 HTTP 端点 |
+| `NanoHttp` | 1.4.2（传递） | 传输层 |
 | .NET | net10.0 | 唯一 TFM |
 
 包内附带 `LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/MCP.md`、`docs/PERFORMANCE.md`。

@@ -1,5 +1,37 @@
 # 变更记录
 
+## 1.4.2（2026-12-19）
+
+新增 **`samples/NanoHttp.Launcher`**：一个主机、三个协议、一个依赖注入容器、一份数据。
+另给 `NanoHttp.OpcUa` 补一个有实际用途的公开事件。
+
+### 新增
+
+- **`NanoHttp.Launcher`**（可执行示例主机，端口 HTTP 8095（含 `/mcp`）+ OPC UA 4841）：
+  - **一份共享数据**：`DeviceState` 单例（6 个点位 + 256 条事件环形日志）。
+    采样点只读（`temperature` / `pressure` / `humidity` / `counter`），设定点可写（`setpoint` / `running`）。
+  - **三个后台任务**（`BackgroundService`）：`SamplerJob`（1s 采样）、`CounterJob`（1s 计数 + 心跳）、
+    `StatsJob`（30s 统计）；`JobRegistry` 提供状态查询。
+  - **三协议共用一个 `IServiceProvider`**：HTTP API（`/api/health` `/api/points` `/api/events`
+    `/api/jobs` `/api/di`）、MCP（5 工具 + 3 资源 + 1 提示词，挂在同端口 `/mcp`）、
+    OPC UA（`Objects/Device/<name>`，`ns=1;s=<name>`）。
+    任一协议写入 → 另外两个协议立刻读到（`lastSource` 记 http / mcp / opcua / job）。
+  - **目录分层**：`Domain/`（纯状态，不依赖任何协议库）→ `Jobs/`（只写 Domain）→
+    `Protocols/{Http,Mcp,OpcUa}/`（协议 ↔ Domain 翻译，互不调用）→ `Json/`（AOT 源生成 DTO）→
+    `Hosting/`（`ServiceRegistration` + `LauncherHost`）→ `SelfTest/`。
+  - **`--selftest` 28 项**（不起网络）：DI 三生命周期、HTTP API 实打、HTML 页面、MCP 工具、OPC UA 点位与写回。
+  - **可视化页面**：`GET /` 返回 `wwwroot/index.html`——点位表（每 2 秒刷新，可写点位可直接改值）、
+    设备事件流、后台任务状态、HTTP API 测试台（方法+路径+请求体 → 状态码/耗时/格式化响应）、
+    DI 状态。单文件零外部依赖，支持明暗两套配色。
+  - 自带 README（分层图与依赖规则表、点位表、三协议端点表、DI 表、页面说明）。
+- **`OpcUaServer.ValueWrittenByClient` 事件**：外部客户端 `Write` 成功后触发
+  （`Action<OpcUaNodeId, OpcUaVariant>`），用于把外部写入桥回应用自己的状态层；
+  `RaiseValueWrittenByClient` 供宿主自定义写路径显式触发。服务端自己 `UpdateValue` 不触发（避免回环）。
+
+### 备注
+
+- Launcher 在 `samples/`（与其它示例并列），已加入 `NanoHttp.slnx`。
+
 ## 1.4.1（2026-12-19）
 
 `NanoHttp.OpcUa` **生产化加固**：补齐分块传输、会话强制、订阅、分页与并发保护。

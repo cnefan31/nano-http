@@ -528,6 +528,7 @@ internal sealed class ServiceDispatcher
         if (value.Value.Type != node.DataType) return OpcUaStatusCodes.BadTypeMismatch;
 
         _space.SetValueInternal(node, value.Value, DateTime.UtcNow);
+        _server.RaiseValueWrittenByClient(nodeId, value.Value);
         return OpcUaStatusCodes.Good;
     }
 

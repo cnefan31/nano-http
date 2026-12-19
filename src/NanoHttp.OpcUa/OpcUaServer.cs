@@ -353,6 +353,23 @@ public sealed class OpcUaServer : IAsyncDisposable
         return true;
     }
 
+    /// <summary>
+    /// 外部 OPC UA 客户端通过 <c>Write</c> 服务成功写入某个点位时触发。
+    /// 参数是点位 NodeId 与新值。<b>在连接线程上同步调用</b>，处理器要快（不要阻塞 I/O）。
+    /// <para>
+    /// 用途：把外部写入桥回应用自己的状态层（点位值/数据库/其他协议的视图）。
+    /// 服务端自己调 <c>UpdateValue(...)</c> 不会触发本事件（避免回环）。
+    /// </para>
+    /// </summary>
+    public event Action<OpcUaNodeId, OpcUaVariant>? ValueWrittenByClient;
+
+    /// <summary>
+    /// 触发 <see cref="ValueWrittenByClient"/>。由 <c>Write</c> 服务在写入成功后调用；
+    /// 宿主若有自己的写路径（自定义服务、方法调用等），也可在写入后显式调用它以保持桥接一致。
+    /// </summary>
+    public void RaiseValueWrittenByClient(OpcUaNodeId nodeId, OpcUaVariant value)
+        => ValueWrittenByClient?.Invoke(nodeId, value);
+
     /// <summary>按 NamespaceArray 查找节点（按 BrowseName，在给定父下）。</summary>
     public OpcUaNode? FindByBrowseName(OpcUaNodeId parent, string browseName)
     {

@@ -689,6 +689,97 @@ public class ProductionTests : IAsyncLifetime
         Assert.Equal(subscriptionId, reader.ReadUInt32());
     }
 
+    // ============ 外部写入事件 ============
+
+    [Fact]
+    public async Task ClientWriteRaisesValueWrittenByClient()
+    {
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(_port);
+        OpcUaNodeId token = await ActivateAsync(client);
+
+        var seen = new List<(OpcUaNodeId Id, OpcUaVariant Value)>();
+        _server.ValueWrittenByClient += (id, value) => seen.Add((id, value));
+
+        var buffer = new ArrayBufferWriter<byte>(64);
+        var w = new OpcUaBinaryWriter(buffer);
+        MiniUaClient.WriteRequestHeader(ref w, token, 130);
+        w.WriteInt32(1);
+        w.WriteNodeId(_pressureId);
+        w.WriteUInt32(13);
+        w.WriteString(null);
+        w.WriteDataValue(OpcUaDataValue.Of(OpcUaVariant.FromDouble(77.5)));
+
+        (uint typeId, _) = await client.SendRequestAsync(673, buffer.WrittenSpan.ToArray());
+        Assert.Equal(676u, typeId);
+
+        Assert.Single(seen);
+        Assert.Equal(_pressureId, seen[0].Id);
+        Assert.Equal(OpcUaBuiltInType.Double, seen[0].Value.Type);
+        Assert.Equal(77.5, (double)seen[0].Value.Scalar!);
+    }
+
+    [Fact]
+    public async Task ServerSideUpdateDoesNotRaiseValueWrittenByClient()
+    {
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(_port);
+        OpcUaNodeId token = await ActivateAsync(client);
+        _ = token;
+
+        int count = 0;
+        void Handler(OpcUaNodeId id, OpcUaVariant value) { _ = id; _ = value; count++; }
+        _server.ValueWrittenByClient += Handler;
+        try
+        {
+            Assert.True(_server.UpdateValue(_temperatureId, 12.5));
+            Assert.Equal(0, count);   // 服务端自己更新不触发
+        }
+        finally
+        {
+            _server.ValueWrittenByClient -= Handler;
+        }
+    }
+
+    [Fact]
+    public async Task RejectedWriteDoesNotRaiseValueWrittenByClient()
+    {
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(_port);
+        OpcUaNodeId token = await ActivateAsync(client);
+
+        int count = 0;
+        void Handler(OpcUaNodeId id, OpcUaVariant value) { _ = id; _ = value; count++; }
+        _server.ValueWrittenByClient += Handler;
+        try
+        {
+            // 只读点位：写入被拒，不应触发事件
+            var buffer = new ArrayBufferWriter<byte>(64);
+            var w = new OpcUaBinaryWriter(buffer);
+            MiniUaClient.WriteRequestHeader(ref w, token, 131);
+            w.WriteInt32(1);
+            w.WriteNodeId(_temperatureId);
+            w.WriteUInt32(13);
+            w.WriteString(null);
+            w.WriteDataValue(OpcUaDataValue.Of(OpcUaVariant.FromDouble(99.9)));
+
+            await client.SendRequestAsync(673, buffer.WrittenSpan.ToArray());
+            Assert.Equal(0, count);
+        }
+        finally
+        {
+            _server.ValueWrittenByClient -= Handler;
+        }
+    }
+
+    [Fact]
+    public async Task RaiseValueWrittenByClientInvokesSubscribers()
+    {
+        await using OpcUaServer server = new(new OpcUaServerOptions());
+        int count = 0;
+        server.ValueWrittenByClient += (id, value) => { _ = id; _ = value; count++; };
+        server.RaiseValueWrittenByClient(OpcUaNodeId.Numeric(1, 1), OpcUaVariant.FromInt32(1));
+        Assert.Equal(1, count);
+        await Task.CompletedTask;
+    }
+
     // ============ 并发与超时 ============
 
     [Fact]

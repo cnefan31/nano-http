@@ -12,12 +12,12 @@ CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger`
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.Server --version 1.4.1
+dotnet add package NanoHttp.Server --version 1.4.2
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp` | 1.4.1（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
+| `NanoHttp` | 1.4.2（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
 | `Microsoft.Extensions.Logging.Abstractions` | 10.0.13 | `ILogger` 结构化日志 |
 | `Microsoft.Extensions.DependencyInjection.Abstractions` | 10.0.13 | 每请求 DI 作用域 |
 | `Microsoft.Extensions.Hosting.Abstractions` | 10.0.13 | `IHostedService` / 通用主机 |

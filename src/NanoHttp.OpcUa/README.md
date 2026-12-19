@@ -12,12 +12,12 @@
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.OpcUa --version 1.4.1
+dotnet add package NanoHttp.OpcUa --version 1.4.2
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp` | 1.4.1（传递） | 复用 `NanoHttpOptions` 的传输钩子（`NoDelay` / `Backlog` / `CreateBoundListenSocket`）与 `ILogger` 抽象 |
+| `NanoHttp` | 1.4.2（传递） | 复用 `NanoHttpOptions` 的传输钩子（`NoDelay` / `Backlog` / `CreateBoundListenSocket`）与 `ILogger` 抽象 |
 | `Microsoft.Extensions.Logging.Abstractions` | 10.0.13（传递） | `OpcUaServerOptions.Logger` |
 | .NET | net10.0 | 唯一 TFM |
 
@@ -113,10 +113,24 @@ async with Client(url="opc.tcp://127.0.0.1:4840") as client:
 | `UpdateValue(OpcUaNodeId nodeId, object? value, DateTime? timestamp = null)` | 点位 ID、CLR 值 | `bool` | 更新点位值（按点位声明的 `DataType` 装箱）。返回 false 表示节点不存在/不是变量 |
 | `UpdateValue(OpcUaNodeId nodeId, OpcUaVariant value, DateTime? timestamp = null)` | 点位 ID、Variant | `bool` | 直接给 Variant |
 | `FindByBrowseName(OpcUaNodeId parent, string browseName)` | 父节点、名字 | `OpcUaNode?` | 按 BrowseName 找子节点 |
+| `ValueWrittenByClient`（事件） | `(OpcUaNodeId, OpcUaVariant)` | — | 外部客户端 `Write` 成功后触发；把外部写入桥回应用自己的状态层 |
+| `RaiseValueWrittenByClient(nodeId, value)` | 点位 ID、Variant | `void` | 自定义写路径也可显式触发该事件 |
 
 `UpdateValue` 支持 `double` / `float` / `int` / `uint` / `long` / `ulong` / `short` / `ushort` /
 `byte` / `sbyte` / `bool` / `string` / `DateTime` / `byte[]` / `Guid`，以及它们的数组
 （`double[]` / `string[]` 等）。**线程安全**（内部按节点写，读侧快照）。
+
+**外部写入回调**（把 OPC UA 侧的 `Write` 桥回应用状态）：
+
+```csharp
+server.ValueWrittenByClient += (nodeId, value) =>
+{
+    // 在连接线程上同步调用：处理器要快，不要阻塞 I/O
+    myState.Apply(nodeId, value);
+};
+```
+
+服务端自己调 `UpdateValue` **不会**触发该事件（避免与自己的同步循环回环）。
 
 ### `OpcUaServerOptions`
 
@@ -324,7 +338,7 @@ AOT 二进制 `--selftest` 20/20（与 JIT 相同）。
 dotnet run --project samples/NanoHttp.OpcUa.Sample                  # 监听 opc.tcp://127.0.0.1:4840
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4841
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest    # 20 项编码往返自测
-dotnet test tests/NanoHttp.OpcUa.Tests                              # 133 项
+dotnet test tests/NanoHttp.OpcUa.Tests                              # 137 项
 ```
 
 测试覆盖：编码往返（全部标量/数组类型、错误输入）、地址空间、真实 socket 协议级端到端、

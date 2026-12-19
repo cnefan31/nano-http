@@ -55,6 +55,9 @@ jobs:
       - name: OPC UA 协议自测
         run: dotnet samples/NanoHttp.OpcUa.Sample/bin/Release/net10.0/nanohttp-opcua-sample.dll --selftest
 
+      - name: Launcher 自测（三协议共用一个 DI 容器）
+        run: dotnet samples/NanoHttp.Launcher/bin/Release/net10.0/nanohttp-launcher.dll --selftest
+
       - name: 打包
         run: |
           dotnet pack src/NanoHttp/NanoHttp.csproj -c Release --no-build -o artifacts

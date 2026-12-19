@@ -3,6 +3,7 @@
     <Project Path="samples/NanoHttp.Sample/NanoHttp.Sample.csproj" />
     <Project Path="samples/NanoHttp.Mcp.Sample/NanoHttp.Mcp.Sample.csproj" />
     <Project Path="samples/NanoHttp.OpcUa.Sample/NanoHttp.OpcUa.Sample.csproj" />
+    <Project Path="samples/NanoHttp.Launcher/NanoHttp.Launcher.csproj" />
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/NanoHttp.Server/NanoHttp.Server.csproj" />
