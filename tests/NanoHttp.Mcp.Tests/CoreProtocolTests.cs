@@ -259,6 +259,108 @@ public class CoreProtocolTests
         Assert.Contains("-32700", output);
     }
 
+    [Fact]
+    public async Task PromptsListAndGetReturnMessages()
+    {
+        await using TestHost host = await TestHost.StartAsync(s => s.AddPrompt(new McpPrompt
+        {
+            Name = "greet",
+            Title = "问候",
+            Description = "生成问候提示词",
+            Arguments = [new McpPromptArgument { Name = "who", Description = "对象", Required = true }],
+            Handler = (arguments, _) =>
+            {
+                string who = arguments.TryGetValue("who", out string? v) ? v : "world";
+                return ValueTask.FromResult(McpPromptResult.FromUserText($"你好，{who}", "问候"));
+            },
+        }));
+
+        (_, string list, _) = await PostAsync(host, """{"jsonrpc":"2.0","id":1,"method":"prompts/list","params":{}}""");
+        Assert.Contains("\"name\":\"greet\"", list);
+        Assert.Contains("\"title\":\"问候\"", list);
+        Assert.Contains("\"name\":\"who\"", list);
+
+        (_, string got, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"greet","arguments":{"who":"飞哥"}}}""");
+        Assert.Contains("你好，飞哥", got);
+        Assert.Contains("\"role\":\"user\"", got);
+        Assert.Contains("\"description\":\"问候\"", got);
+    }
+
+    [Fact]
+    public async Task PromptGetUnknownNameReturnsInvalidParams()
+    {
+        await using TestHost host = await TestHost.StartAsync(s => s.AddPrompt(new McpPrompt
+        {
+            Name = "p1",
+            Handler = (_, _) => ValueTask.FromResult(McpPromptResult.FromUserText("x")),
+        }));
+
+        (_, string body, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"nope"}}""");
+        Assert.Contains("-32602", body);
+    }
+
+    [Fact]
+    public async Task ToolResultContentVariantsSerialize()
+    {
+        await using TestHost host = await TestHost.StartAsync(s =>
+        {
+            s.AddTool(new McpTool
+            {
+                Name = "img",
+                Handler = _ => ValueTask.FromResult(McpToolResult.FromContent(
+                    McpContent.FromImage("iVBORw0KGgo=", "image/png"))),
+            });
+            s.AddTool(new McpTool
+            {
+                Name = "audio",
+                Handler = _ => ValueTask.FromResult(McpToolResult.FromContent(
+                    McpContent.FromAudio("UklGRg==", "audio/wav"))),
+            });
+            s.AddTool(new McpTool
+            {
+                Name = "link",
+                Handler = _ => ValueTask.FromResult(McpToolResult.FromContent(
+                    McpContent.FromResourceLink("test://info", "info", "说明", "text/plain"))),
+            });
+            s.AddTool(new McpTool
+            {
+                Name = "embed",
+                Handler = _ => ValueTask.FromResult(McpToolResult.FromContent(
+                    McpContent.FromEmbeddedTextResource("test://info", "embedded text", "text/plain"))),
+            });
+            s.AddTool(new McpTool
+            {
+                Name = "blob",
+                Handler = _ => ValueTask.FromResult(McpToolResult.FromContent(
+                    McpContent.FromEmbeddedBlobResource("test://bin", "AQID", "application/octet-stream"))),
+            });
+        });
+
+        (_, string img, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"img","arguments":{}}}""");
+        Assert.Contains("\"type\":\"image\"", img);
+        Assert.Contains("\"mimeType\":\"image/png\"", img);
+
+        (_, string audio, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"audio","arguments":{}}}""");
+        Assert.Contains("\"type\":\"audio\"", audio);
+
+        (_, string link, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"link","arguments":{}}}""");
+        Assert.Contains("\"type\":\"resource_link\"", link);
+
+        (_, string embed, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"embed","arguments":{}}}""");
+        Assert.Contains("\"type\":\"resource\"", embed);
+        Assert.Contains("embedded text", embed);
+
+        (_, string blob, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"blob","arguments":{}}}""");
+        Assert.Contains("application/octet-stream", blob);
+    }
+
     private static async Task<(int Status, string Body, HttpResponseMessage Raw)> PostAsync(
         TestHost host, string body, params (string Name, string Value)[] headers)
     {

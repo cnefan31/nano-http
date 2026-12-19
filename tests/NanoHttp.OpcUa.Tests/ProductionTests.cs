@@ -95,9 +95,10 @@ public class ProductionTests : IAsyncLifetime
         }
         else
         {
-            // UserNameIdentityToken(324)：UserName, Password(ByteString), EncryptionAlgorithm
+            // UserNameIdentityToken(324)：PolicyId, UserName, Password(ByteString), EncryptionAlgorithm
             var body = new ArrayBufferWriter<byte>(64);
             var bw = new OpcUaBinaryWriter(body);
+            bw.WriteString("username");      // PolicyId（Part 4 §7.40.4 的第一个字段）
             bw.WriteString(userName);
             bw.WriteByteString(System.Text.Encoding.UTF8.GetBytes(password ?? string.Empty));
             bw.WriteString(null);

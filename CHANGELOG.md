@@ -1,5 +1,42 @@
 # 变更记录
 
+## 1.4.3（2026-12-19）
+
+**互操作缺陷修复 + 生产部署指南 + 协议级安全回归脚本**（按上一轮「上生产前的阻塞项」落地）。
+
+### 修复
+
+- **OPC UA 用户名认证对真实客户端无效**（`UserNameIdentityToken` 漏读 `PolicyId`）：
+  按 OPC Part 4 §7.40.4，令牌第一个字段是 `PolicyId`，其次才是 `UserName` / `Password` /
+  `EncryptionAlgorithm`。服务端直接从 `UserName` 读，字段整体错位 → asyncua 等真实客户端
+  即使口令正确也回 `BadUserAccessDenied`。测试构造器也漏了 `PolicyId`，所以测试一直没抓到。
+  现在两边都按规范补齐。
+
+### 新增
+
+- **`docs/DEPLOYMENT.md`**：生产部署指南——OPC UA 只支持 `SecurityPolicy#None`（必须前置 TLS 隧道，
+  给 nginx stream / stunnel 配置）、必改配置表（`AllowAnonymous=false`、`IdleTimeoutMilliseconds`、
+  `MaxSessions` 等）、已知语义缺口、MCP 挂鉴权中间件的写法、上生产检查清单。
+- **`tools/mcp-security-test.sh`**（22 项）：Origin 校验（含 `null` 与子域伪造）、Accept 协商、
+  畸形 JSON-RPC（空体 / 非法 / 批量数组 / 未知方法 / 无 jsonrpc / 200 层嵌套）、4 MB 请求体上限、
+  会话伪造、2026-07-28 信封时代头校验、`GET` 缺 SSE Accept、路径穿越、未注册方法 405。
+- **`tools/opcua-security-test.sh`**：默认 8 项（只读写入被拒、类型不匹配、未知/非法 NodeId、
+  垃圾字节、空连接不阻塞他人…）；加 `--auth` 跑生产加固配置 10 项（匿名被拒、用户名可登录、
+  错口令被拒）。示例加 `--auth` 模式（`AllowAnonymous=false` + `UserName=operator` +
+  `IdleTimeoutMilliseconds=300000`；口令取 `OPCUA_PASSWORD` 环境变量）。
+- **`tools/opcua-soak.py`**：OPC UA 长稳压测（多客户端读写 + 订阅 + 重连 + 服务端 RSS 采样）。
+  60s × 6 客户端实测 857k 次操作（写 215k）、0 错误、14238 ops/s、订阅通知 61 条。
+- **MCP 覆盖率**：`tests/NanoHttp.Mcp.Tests` 加 `coverlet.collector`，补 3 项测试（prompts/list+get、
+  未知提示词、5 种 content 变体：image/audio/resource_link/embedded text/embedded blob）。
+  覆盖率 **行 74.8% / 分支 66.6%**（补测前 67.0% / 58.6%）。测试 34 → 37。
+- **CI / release**：加「MCP 安全回归」「OPC UA 安全回归」两步（后者 pip 装 asyncua 2.2.0，
+  跑默认与 `--auth` 两种模式）。
+
+### 变更
+
+- 四包版本 1.4.2 → 1.4.3。
+- `samples/NanoHttp.OpcUa.Sample` 加 `--auth` 参数（演示 §1.3 的三件必改）。
+
 ## 1.4.2（2026-12-19）
 
 新增 **`samples/NanoHttp.Launcher`**：一个主机、三个协议、一个依赖注入容器、一份数据。

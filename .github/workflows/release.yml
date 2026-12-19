@@ -92,6 +92,30 @@ jobs:
           python3 tools/proto-check.py /tmp/proto.json
           pkill -f nanohttp-sample || true
 
+      - name: MCP 安全回归
+        run: |
+          dotnet samples/NanoHttp.Mcp.Sample/bin/Release/net10.0/nanohttp-mcp-sample.dll --http 8092 &
+          for i in $(seq 1 40); do
+            curl -sf -o /dev/null -X POST http://127.0.0.1:8092/mcp \
+              -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}' && break
+            sleep 0.5
+          done
+          chmod +x tools/mcp-security-test.sh
+          ./tools/mcp-security-test.sh 127.0.0.1 8092
+          pkill -f nanohttp-mcp-sample || true
+
+      - name: OPC UA 安全回归
+        run: |
+          python3 -m pip install --quiet asyncua==2.2.0
+          dotnet samples/NanoHttp.OpcUa.Sample/bin/Release/net10.0/nanohttp-opcua-sample.dll --port 4840 &
+          dotnet samples/NanoHttp.OpcUa.Sample/bin/Release/net10.0/nanohttp-opcua-sample.dll --port 4845 --auth &
+          sleep 3
+          chmod +x tools/opcua-security-test.sh
+          OPCUA_PYTHON=python3 ./tools/opcua-security-test.sh 127.0.0.1 4840
+          OPCUA_PYTHON=python3 ./tools/opcua-security-test.sh 127.0.0.1 4845 python3 --auth
+          pkill -f nanohttp-opcua-sample || true
+
       - name: 打包
         run: |
           dotnet pack src/NanoHttp/NanoHttp.csproj -c Release --no-build -o artifacts /p:Version=${{ steps.ver.outputs.version }}

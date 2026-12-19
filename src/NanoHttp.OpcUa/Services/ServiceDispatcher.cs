@@ -313,6 +313,9 @@ internal sealed class ServiceDispatcher
             {
                 if (tokenTypeId.IsString == false && tokenTypeId.NumericIdentifier == 324)   // UserNameIdentityToken
                 {
+                    // 按 Part 4 §7.40.4：PolicyId, UserName, Password, EncryptionAlgorithm。
+                    // PolicyId 必须读掉，否则后面的字段整体错位（真实客户端如 asyncua 都带它）。
+                    reader.ReadString();      // PolicyId
                     userName = reader.ReadString();
                     byte[]? passwordBytes = reader.ReadByteString();
                     password = passwordBytes is null ? null : System.Text.Encoding.UTF8.GetString(passwordBytes);

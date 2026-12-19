@@ -19,7 +19,7 @@
   <!-- ==================== NuGet 包元数据 ==================== -->
   <PropertyGroup>
     <PackageId>NanoHttp.Mcp</PackageId>
-    <Version>1.4.2</Version>
+    <Version>1.4.3</Version>
     <Authors>cnefan31</Authors>
     <Company>cnefan31</Company>
     <Product>NanoHttp.Mcp</Product>

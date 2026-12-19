@@ -9,6 +9,7 @@ namespace NanoHttp.OpcUa.Sample;
 /// <code>
 /// dotnet run                    # 监听 opc.tcp://127.0.0.1:4840
 /// dotnet run -- --port 4841     # 换端口
+/// dotnet run -- --auth          # 生产加固：关匿名 + 用户名认证 + 空闲超时（口令 opcua-demo）
 /// dotnet run -- --selftest      # 进程内自测（编码往返 + 地址空间）
 /// </code>
 /// </summary>
@@ -31,6 +32,16 @@ public static class Program
             ApplicationUri = "urn:nanohttp:opcua:sample",
             Port = port,
         };
+
+        // --auth：演示「上生产必备的三件」（docs/DEPLOYMENT.md §1.3）。
+        // 口令从环境变量取（OPCUA_PASSWORD），不写死在代码里；未设时用 examples 的演示口令。
+        if (args.Contains("--auth"))
+        {
+            options.AllowAnonymous = false;
+            options.UserName = "operator";
+            options.Password = Environment.GetEnvironmentVariable("OPCUA_PASSWORD") ?? "opcua-demo";
+            options.IdleTimeoutMilliseconds = 300_000;
+        }
 
         await using var server = new OpcUaServer(options);
         RegisterPoints(server);

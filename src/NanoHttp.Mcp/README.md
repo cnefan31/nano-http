@@ -13,13 +13,13 @@
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.Mcp --version 1.4.2
+dotnet add package NanoHttp.Mcp --version 1.4.3
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp.Server` | 1.4.2（传递） | `McpHttpTransport` 需要 `NanoWebServer` 的 HTTP 端点 |
-| `NanoHttp` | 1.4.2（传递） | 传输层 |
+| `NanoHttp.Server` | 1.4.3（传递） | `McpHttpTransport` 需要 `NanoWebServer` 的 HTTP 端点 |
+| `NanoHttp` | 1.4.3（传递） | 传输层 |
 | .NET | net10.0 | 唯一 TFM |
 
 包内附带 `LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/MCP.md`、`docs/PERFORMANCE.md`。
@@ -247,8 +247,12 @@ HTTP 还要 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 三头；`server/
 dotnet run --project samples/NanoHttp.Mcp.Sample              # stdio（默认）
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --http 8092   # Streamable HTTP：POST /mcp
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --selftest    # 21 项自测
-dotnet test tests/NanoHttp.Mcp.Tests                          # 34 项
+dotnet test tests/NanoHttp.Mcp.Tests                          # 37 项
 ```
+
+覆盖率（`coverlet.collector` + `--collect:"XPlat Code Coverage"`）：行 **74.8%** / 分支 **66.6%**。
+协议级安全回归：`./tools/mcp-security-test.sh 127.0.0.1 8092`（22 项：Origin 校验、Accept 协商、
+畸形 JSON-RPC、4 MB 请求体上限、会话伪造、信封时代头校验、路径穿越）。
 
 ---
 

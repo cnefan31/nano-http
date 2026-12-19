@@ -12,12 +12,12 @@
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.OpcUa --version 1.4.2
+dotnet add package NanoHttp.OpcUa --version 1.4.3
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp` | 1.4.2（传递） | 复用 `NanoHttpOptions` 的传输钩子（`NoDelay` / `Backlog` / `CreateBoundListenSocket`）与 `ILogger` 抽象 |
+| `NanoHttp` | 1.4.3（传递） | 复用 `NanoHttpOptions` 的传输钩子（`NoDelay` / `Backlog` / `CreateBoundListenSocket`）与 `ILogger` 抽象 |
 | `Microsoft.Extensions.Logging.Abstractions` | 10.0.13（传递） | `OpcUaServerOptions.Logger` |
 | .NET | net10.0 | 唯一 TFM |
 

@@ -181,7 +181,7 @@ dotnet run -- --selftest                    # 进程内协议自测（21 项）
 
 | 验证项 | 结果 |
 |---|---|
-| `tests/NanoHttp.Mcp.Tests` | **34 / 34** 通过（HTTP 传输、会话、Origin、错误码、订阅流、分页、日志阈值、stdio） |
+| `tests/NanoHttp.Mcp.Tests` | **37 / 37** 通过（HTTP 传输、会话、Origin、错误码、订阅流、分页、日志阈值、stdio） |
 | `samples/NanoHttp.Mcp.Sample --selftest` | **21 / 21** 通过（进程内 stdio 自测） |
 | 官方 python `mcp` 1.26.0（stdio） | `initialize` / `tools` / `resources` / `prompts` / `templates` 全通 |
 | 官方 python `mcp` 1.26.0（Streamable HTTP） | 同上全通 |
