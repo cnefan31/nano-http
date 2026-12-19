@@ -62,6 +62,38 @@ jobs:
           dotnet pack src/NanoHttp.Mcp/NanoHttp.Mcp.csproj -c Release --no-build -o artifacts
           dotnet pack src/NanoHttp.OpcUa/NanoHttp.OpcUa.csproj -c Release --no-build -o artifacts
 
+      - name: 包内 README 检查
+        run: |
+          # 每个包必须带自己的 README（不是仓库根 README），且与源文件逐字节一致。
+          python3 - <<'PYCHK'
+          import zipfile, pathlib, re, sys
+          pkgs = {
+              "NanoHttp": "src/NanoHttp/README.md",
+              "NanoHttp.Server": "src/NanoHttp.Server/README.md",
+              "NanoHttp.Mcp": "src/NanoHttp.Mcp/README.md",
+              "NanoHttp.OpcUa": "src/NanoHttp.OpcUa/README.md",
+          }
+          bad = 0
+          for pkg, src in pkgs.items():
+              # 用精确正则：glob 的 f"{pkg}.*.nupkg" 会把 NanoHttp.Mcp.1.4.1.nupkg 也匹配进来
+              nupkg = next((p for p in pathlib.Path("artifacts").glob("*.nupkg")
+                            if re.fullmatch(re.escape(pkg) + r"\.[0-9].*\.nupkg", p.name)), None)
+              if nupkg is None:
+                  print(f"::error::{pkg} 的 nupkg 未找到"); bad += 1; continue
+              with zipfile.ZipFile(nupkg) as z:
+                  names = z.namelist()
+                  if "README.md" not in names:
+                      print(f"::error::{pkg} 包内没有 README.md"); bad += 1; continue
+                  packed = z.read("README.md")
+                  expected = pathlib.Path(src).read_bytes()
+                  if packed != expected:
+                      print(f"::error::{pkg} 包内 README.md 与 {src} 不一致"); bad += 1; continue
+                  if b"NanoHttp.OpcUa" not in packed and pkg != "NanoHttp.OpcUa":
+                      pass
+                  print(f"ok  {pkg}: README.md {len(packed)} 字节，与 {src} 一致")
+          sys.exit(1 if bad else 0)
+          PYCHK
+
       - name: 校验包内容
         run: |
           ls -la artifacts/

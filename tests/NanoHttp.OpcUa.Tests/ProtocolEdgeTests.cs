@@ -440,6 +440,40 @@ public class ProtocolEdgeTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task MonitoredItemsOverLimitIsRejected()
+    {
+        var options = new OpcUaServerOptions { Port = 0, MaxMonitoredItemsPerSubscription = 2 };
+        await using var server = new OpcUaServer(options);
+        OpcUaNode process = server.AddressSpace.AddObject("P");
+        OpcUaNodeId id = OpcUaNodeId.String(1, "V");
+        server.AddressSpace.AddVariable("V", OpcUaBuiltInType.Int32, 1, parent: process.NodeId, id: id);
+        await server.StartAsync();
+
+        (MiniUaClient client, OpcUaNodeId token) = await ConnectAsync(server.BoundPort);
+        await using (client)
+        {
+            (_, byte[] sub) = await client.SendRequestAsync(787, BuildCreateSubscription(token, 700));
+            var sr = new OpcUaBinaryReader(sub.AsSpan());
+            MiniUaClient.SkipResponseHeader(ref sr);
+            uint subId = sr.ReadUInt32();
+
+            (_, byte[] items) = await client.SendRequestAsync(751,
+                BuildCreateMonitoredItems(token, 701, subId, (id, 1), (id, 2), (id, 3)));
+            var ir = new OpcUaBinaryReader(items.AsSpan());
+            MiniUaClient.SkipResponseHeader(ref ir);
+            Assert.Equal(3, ir.ReadInt32());
+
+            Assert.Equal(OpcUaStatusCodes.Good, ir.ReadUInt32());
+            ir.ReadUInt32(); ir.ReadDouble(); ir.ReadUInt32(); ir.ReadNodeId(); ir.ReadByte();
+            Assert.Equal(OpcUaStatusCodes.Good, ir.ReadUInt32());
+            ir.ReadUInt32(); ir.ReadDouble(); ir.ReadUInt32(); ir.ReadNodeId(); ir.ReadByte();
+
+            // 第 3 个超过 MaxMonitoredItemsPerSubscription = 2
+            Assert.Equal(OpcUaStatusCodes.BadTooManyMonitoredItems, ir.ReadUInt32());
+        }
+    }
+
     // ============ 帧头与错误帧 ============
 
     [Fact]

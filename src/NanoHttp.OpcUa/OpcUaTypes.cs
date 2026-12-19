@@ -194,6 +194,9 @@ public static class OpcUaStatusCodes
 
     /// <summary>BadNodeClassInvalid。</summary>
     public const uint BadNodeClassInvalid = 0x805F0000;
+
+    /// <summary>BadTooManyMonitoredItems。</summary>
+    public const uint BadTooManyMonitoredItems = 0x80DB0000;
 }
 
 /// <summary>本库会用到 OPC UA 标准节点 NodeId（命名空间 0）。</summary>

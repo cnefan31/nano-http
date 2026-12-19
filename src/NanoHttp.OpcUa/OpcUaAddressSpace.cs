@@ -1,21 +1,5 @@
 namespace NanoHttp.OpcUa;
 
-/// <summary>点位写回结果。</summary>
-public enum OpcUaWriteResult
-{
-    /// <summary>写入成功。</summary>
-    Ok = 0,
-
-    /// <summary>节点不存在。</summary>
-    NodeNotWritable = 1,
-
-    /// <summary>类型不匹配。</summary>
-    TypeMismatch = 2,
-
-    /// <summary>被拒绝（自定义校验/业务规则）。</summary>
-    Denied = 3,
-}
-
 /// <summary>一个 OPC UA 节点（对象节点或变量节点）。</summary>
 public sealed class OpcUaNode
 {

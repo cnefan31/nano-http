@@ -33,10 +33,15 @@
 - **用户认证**：`UserNameIdentityToken`（324）解析，`AllowAnonymous=false` 时匿名被拒；
   `EndpointDescription` 按是否配置用户名公布 1~2 条 UserTokenPolicy。
 - **会话超时回收**、**`MaxSubscriptionsPerSession` / `MaxMonitoredItemsPerSubscription` 限额**。
-- **测试**：`tests/NanoHttp.OpcUa.Tests` 70 → **132** 项
-  （新增 `ProductionTests` 20 项、`EncodingCoverageTests` 30 项、`ProtocolEdgeTests` 12 项）。
+- **测试**：`tests/NanoHttp.OpcUa.Tests` 70 → **133** 项
+  （新增 `ProductionTests` 20 项、`EncodingCoverageTests` 30 项、`ProtocolEdgeTests` 13 项）。
   示例 `--selftest` 16 → **20** 项（Variant 新增 NodeId/QualifiedName/LocalizedText/StatusCode）。
 - **文档**：`docs/OpcUa.md` 增「生产化保证」表与属性值类型表。
+- **生效的选项**：`MaxMonitoredItemsPerSubscription`（→ `BadTooManyMonitoredItems`）、
+  `MaxChunkSize`（与对端 `ReceiveBufferSize` 取小）、`Logger`（`LoggerMessage` 源生成，
+  启动/停止/accept 失败/连接异常/连接被拒）。
+- **每个 NuGet 包自带 README**（`src/<包>/README.md` 打包到包根，取代此前四包共用根 README）；
+  仓库根 README 改为总览 + 各包链接。
 
 ### 覆盖率
 

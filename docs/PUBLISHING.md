@@ -91,7 +91,17 @@ OIDC 换取临时 API Key → `dotnet nuget push` → 建 GitHub Release。
 | `NanoHttp.Mcp` | MCP 服务端：JSON-RPC 分发、tools/resources/prompts、stdio 与 Streamable HTTP 传输 |
 | `NanoHttp.OpcUa` | OPC UA 服务端：UA-TCP 二进制协议、点位注册/更新、外部读写与浏览 |
 
-包内均含 `README.md`、`LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`、`docs/API.md`、`docs/PERFORMANCE.md`、`docs/MCP.md`、`docs/OpcUa.md`。
+每个包自带**自己的** `README.md`（源文件 `src/<包>/README.md`，`PackageReadmeFile` 指向它，不再共用仓库根 README）：
+
+| 包 | 包内 README 源 | 同时附带的 docs |
+|---|---|---|
+| `NanoHttp` | `src/NanoHttp/README.md` | `docs/API.md`、`docs/PERFORMANCE.md` |
+| `NanoHttp.Server` | `src/NanoHttp.Server/README.md` | `docs/API.md`、`docs/PERFORMANCE.md` |
+| `NanoHttp.Mcp` | `src/NanoHttp.Mcp/README.md` | `docs/API.md`、`docs/MCP.md`、`docs/PERFORMANCE.md` |
+| `NanoHttp.OpcUa` | `src/NanoHttp.OpcUa/README.md` | `docs/OpcUa.md` |
+
+四包均附 `LICENSE`、`NOTICE`、`SECURITY.md`、`CHANGELOG.md`。
+每个包内 README 必须包含：本库描述、详细用法、各 API 入参与返回、依赖项、性能数据、边界说明。
 
 ### 发布后核对
 

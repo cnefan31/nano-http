@@ -199,7 +199,7 @@ RootFolder(84)
 dotnet run --project samples/NanoHttp.OpcUa.Sample            # 监听 opc.tcp://127.0.0.1:4840
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4841
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest   # 20 项编码往返自测
-dotnet test tests/NanoHttp.OpcUa.Tests                            # 132 项（编码/地址空间/协议/生产化）
+dotnet test tests/NanoHttp.OpcUa.Tests                            # 133 项（编码/地址空间/协议/生产化）
 
 覆盖率：`dotnet test tests/NanoHttp.OpcUa.Tests --collect:"XPlat Code Coverage"` → 行 **90.9%** / 分支 **76.2%**。
 ```

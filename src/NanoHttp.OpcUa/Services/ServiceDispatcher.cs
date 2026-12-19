@@ -1053,6 +1053,12 @@ internal sealed class ServiceDispatcher
                 continue;
             }
 
+            if (sub.Items.Count >= _server.Options.MaxMonitoredItemsPerSubscription)
+            {
+                results.Add((OpcUaStatusCodes.BadTooManyMonitoredItems, 0, 0, 0));
+                continue;
+            }
+
             uint id = _server.SubscriptionEngine!.NextMonitoredItemId();
             double revisedSampling = samplingInterval > 0 ? samplingInterval : sub.PublishingIntervalMs;
             sub.Items.Add(new OpcUaMonitoredItem

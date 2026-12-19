@@ -251,7 +251,8 @@ internal sealed class UaConnection
         // 记住对端能力（用于分块发送）。
         if (receiveBufferSize > 0)
         {
-            _peerMaxChunkSize = (int)Math.Min(receiveBufferSize, 65536);
+            int serverMaxChunk = _server.Options.MaxChunkSize > 0 ? _server.Options.MaxChunkSize : 65536;
+            _peerMaxChunkSize = (int)Math.Min(receiveBufferSize, (uint)serverMaxChunk);
         }
         _peerMaxMessageSize = maxMessageSize > 0 ? (int)Math.Min(maxMessageSize, int.MaxValue) : 0;
         _ = maxChunkCount;

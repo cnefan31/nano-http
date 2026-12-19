@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.Extensions.Logging;
 using NanoHttp.OpcUa.Encoding;
 using NanoHttp.OpcUa.Services;
 using NanoHttp.OpcUa.Transport;
@@ -49,6 +50,9 @@ public sealed class OpcUaServer : IAsyncDisposable
     /// <summary>实际监听端点的端口（启动后可读）。</summary>
     public int BoundPort { get; private set; }
 
+    /// <summary>日志器（未设置时不记录任何日志）。</summary>
+    private ILogger? Logger => _options.Logger;
+
     /// <summary>当前活跃连接数。</summary>
     public long ConnectionCount => Interlocked.Read(ref _connectionCount);
 
@@ -73,6 +77,8 @@ public sealed class OpcUaServer : IAsyncDisposable
         _listener = socket;
         BoundPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
         _startTime = DateTime.UtcNow;
+        if (Logger is { } logger) OpcUaLogging.ServerStarted(logger, $"opc.tcp://{endPoint.Address}:{BoundPort}");
+
         _subscriptionEngine = new OpcUaSubscriptionEngine(this);
         _subscriptionEngine.Start();
         _acceptLoop = AcceptLoopAsync(socket, _stopCts.Token);
@@ -118,6 +124,8 @@ public sealed class OpcUaServer : IAsyncDisposable
             try { await _acceptLoop.ConfigureAwait(false); } catch (OperationCanceledException) { }
             _acceptLoop = null;
         }
+
+        if (Logger is { } logger) OpcUaLogging.ServerStopped(logger);
     }
 
     /// <inheritdoc/>
@@ -140,9 +148,10 @@ public sealed class OpcUaServer : IAsyncDisposable
             {
                 break;
             }
-            catch (SocketException)
+            catch (SocketException ex)
             {
                 if (ct.IsCancellationRequested) break;
+                if (Logger is { } acceptLogger) OpcUaLogging.AcceptFailed(acceptLogger, ex.Message);
                 continue;
             }
             catch (ObjectDisposedException)
@@ -152,6 +161,7 @@ public sealed class OpcUaServer : IAsyncDisposable
 
             if (ConnectionCount >= _options.MaxConcurrentConnections)
             {
+                if (Logger is { } rejectLogger) OpcUaLogging.ConnectionRejected(rejectLogger, "超过最大并发连接数");
                 try { accepted.Close(); } catch (ObjectDisposedException) { }
                 continue;
             }
@@ -178,6 +188,10 @@ public sealed class OpcUaServer : IAsyncDisposable
         catch (IOException) { }
         catch (SocketException) { }
         catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            if (Logger is { } errorLogger) OpcUaLogging.ConnectionError(errorLogger, ex);
+        }
         finally
         {
             _activeConnections.TryRemove(connection.ConnectionId, out _);
