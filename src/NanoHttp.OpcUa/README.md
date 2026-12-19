@@ -144,15 +144,18 @@ server.ValueWrittenByClient += (nodeId, value) =>
 | `AdvertisedHost` / `AdvertisedPort` | null | 对外公布的端点 URL（NAT / 容器场景） |
 | `SecurityPolicyUri` | `…SecurityPolicy#None` | 仅支持 None（见「边界」） |
 | `AllowAnonymous` | true | 允许匿名会话 |
-| `UserName` / `Password` | null | 启用用户名认证（用户名明文 + 口令明文，仅 None 策略） |
+| `UserName` / `Password` | null | 启用用户名认证；**仅 None 策略，用户名与口令明文**（启动时打一条 Warning，需加密时前置 TLS） |
 | `SessionTimeoutMilliseconds` | 3,600,000 | 会话超时；超时由订阅引擎每 25 ms 扫一次并回收 |
-| `SecureChannelLifetimeMilliseconds` | 3,600,000 | 通道令牌生命周期 |
+| `SecureChannelLifetimeMilliseconds` | 3,600,000 | 通道令牌生命周期；过期后请求回 `BadSecureChannelTokenUnknown`，需 OPN Renew |
 | `MaxMessageSize` | 4 MB | 超过的帧回 ERR `BadTcpMessageTooLarge` 并断开 |
 | `MaxConcurrentConnections` | 256 | 超出直接关闭新连接 |
 | `MaxOperationsPerRequest` | 1000 | 单请求 `NodesToRead` / `NodesToWrite` / `Browse` 项数上限 → `BadTooManyOperations` |
 | `MaxSubscriptionsPerSession` | 64 | 超出 → `BadTooManySubscriptions` |
 | `MaxMonitoredItemsPerSubscription` | 1000 | 超出 → `BadTooManyMonitoredItems` |
 | `MaxChunkSize` | 65536 | 发送分块上限（会与对端 `ReceiveBufferSize` 取小） |
+| `MaxPendingPublishRequests` | 64 | 单会话挂起的 Publish 请求上限；超出 → `BadTooManyPublishRequests`（防只在发不消费） |
+| `MaxContinuationPointsPerConnection` | 64 | 单连接 Browse 续传点上限；超出 → `BadNoContinuationPoints` |
+| `PreviousTokenWindowMilliseconds` | 300,000 | 续期后旧 TokenId（`PreviousTokenId`）的额外可用窗口；此后旧令牌失效 |
 | `Logger` | null | `ILogger`；未设置时不记任何日志 |
 | `Transport`（`NanoHttp.NanoHttpOptions`） | — | 复用 `NoDelay` / `Backlog` / `CreateBoundListenSocket` / `Logger` |
 
@@ -338,12 +341,12 @@ AOT 二进制 `--selftest` 20/20（与 JIT 相同）。
 dotnet run --project samples/NanoHttp.OpcUa.Sample                  # 监听 opc.tcp://127.0.0.1:4840
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4841
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest    # 20 项编码往返自测
-dotnet test tests/NanoHttp.OpcUa.Tests                              # 137 项
+dotnet test tests/NanoHttp.OpcUa.Tests                              # 142 项
 ```
 
 测试覆盖：编码往返（全部标量/数组类型、错误输入）、地址空间、真实 socket 协议级端到端、
 订阅（数据变化 / 保活 / Republish）、分页、认证、限额、并发（8 客户端 × 20 次读、并发写读、
-Publish 与读不交错）。覆盖率：`dotnet test --collect:"XPlat Code Coverage"` → 行 **90.9%** / 分支 **76.2%**。
+Publish 与读不交错）。覆盖率：`dotnet test --collect:"XPlat Code Coverage"` → 行 **90.6%** / 分支 **75.9%**。
 
 ---
 

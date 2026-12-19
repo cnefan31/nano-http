@@ -49,8 +49,14 @@ public sealed class OpcUaServerOptions
     /// <summary>会话超时（毫秒）。</summary>
     public uint SessionTimeoutMilliseconds { get; set; } = 3_600_000;
 
-    /// <summary>安全通道令牌生命周期（毫秒）。</summary>
+    /// <summary>安全通道令牌生命周期（毫秒）。超过后旧令牌失效（客户端应 Renew）。</summary>
     public uint SecureChannelLifetimeMilliseconds { get; set; } = 3_600_000;
+
+    /// <summary>
+    /// 通道续期后旧 TokenId（<c>PreviousTokenId</c>）的额外可用窗口（毫秒，默认 300 000）。
+    /// 规范允许续期过渡期里旧令牌仍被接受，但不能永久接受——否则重放窗口无界。
+    /// </summary>
+    public uint PreviousTokenWindowMilliseconds { get; set; } = 300_000;
 
     /// <summary>单条消息最大字节数（超过则断开）。</summary>
     public int MaxMessageSize { get; set; } = 4 * 1024 * 1024;
@@ -69,6 +75,18 @@ public sealed class OpcUaServerOptions
 
     /// <summary>单块最大载荷（ACK 里通告的对端接收缓冲上限）。</summary>
     public int MaxChunkSize { get; set; } = 65536;
+
+    /// <summary>
+    /// 单个会话允许挂起的 Publish 请求上限（默认 64）。超过后回 <c>BadTooManyPublishRequests</c>，
+    /// 避免客户端不断发 Publish 而从不消费、把服务端内存撑爆。
+    /// </summary>
+    public int MaxPendingPublishRequests { get; set; } = 64;
+
+    /// <summary>
+    /// 单条连接允许的 Browse 续传点上限（默认 64）。超过后回 <c>BadNoContinuationPoints</c>。
+    /// 续传点在连接关闭时整体回收（<see cref="UaConnection.ContinuationPoints"/> 随连接丢弃）。
+    /// </summary>
+    public int MaxContinuationPointsPerConnection { get; set; } = 64;
 
     /// <summary>是否记录调试日志。</summary>
     public Microsoft.Extensions.Logging.ILogger? Logger { get; set; }

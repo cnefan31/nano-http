@@ -77,7 +77,14 @@ public sealed class OpcUaServer : IAsyncDisposable
         _listener = socket;
         BoundPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
         _startTime = DateTime.UtcNow;
-        if (Logger is { } logger) OpcUaLogging.ServerStarted(logger, $"opc.tcp://{endPoint.Address}:{BoundPort}");
+        if (Logger is { } logger)
+        {
+            OpcUaLogging.ServerStarted(logger, $"opc.tcp://{endPoint.Address}:{BoundPort}");
+            if (_options.UserName is not null)
+            {
+                OpcUaLogging.UserNameOverPlaintext(logger);
+            }
+        }
 
         _subscriptionEngine = new OpcUaSubscriptionEngine(this);
         _subscriptionEngine.Start();
@@ -216,8 +223,11 @@ public sealed class OpcUaServer : IAsyncDisposable
         public uint ChannelId { get; init; }
         public uint TokenId { get; set; }
 
-        /// <summary>上一个 TokenId（Renew 后仍接受旧令牌，直到下一次 Renew）。</summary>
+        /// <summary>上一个 TokenId（Renew 后仍在 <see cref="PreviousTokenValidUntil"/> 之前接受）。</summary>
         public uint PreviousTokenId { get; set; }
+
+        /// <summary>旧 TokenId 的失效时刻（UTC）；未 Renew 时为 <see cref="DateTime.MinValue"/>。</summary>
+        public DateTime PreviousTokenValidUntil { get; set; }
         public DateTime CreatedAt { get; set; }
         public uint RevisedLifetimeMs { get; set; }
         public string EndpointUrl { get; set; } = string.Empty;
@@ -267,6 +277,8 @@ public sealed class OpcUaServer : IAsyncDisposable
         {
             if (!_channels.TryGetValue(channelId, out ChannelState? channel)) return null;
             channel.PreviousTokenId = channel.TokenId;
+            channel.PreviousTokenValidUntil = DateTime.UtcNow.AddMilliseconds(
+                Math.Min(_options.PreviousTokenWindowMilliseconds, _options.SecureChannelLifetimeMilliseconds));
             channel.TokenId = _nextTokenId++;
             channel.CreatedAt = DateTime.UtcNow;
             channel.RevisedLifetimeMs = _options.SecureChannelLifetimeMilliseconds;

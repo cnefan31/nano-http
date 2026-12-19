@@ -113,6 +113,33 @@ public class HttpTransportTests
     }
 
     [Fact]
+    public async Task DeeplyNestedJsonIsRejectedWithParseError()
+    {
+        await using TestHost host = await TestHost.StartAsync(BuildServer());
+
+        // JsonDocument 默认 MaxDepth = 64：200 层嵌套应被拒（400 + -32700），不得栈溢出。
+        string deep = string.Concat(Enumerable.Repeat("{\"a\":", 200)) + "1" + new string('}', 200);
+        (int status, string body, _) = await PostAsync(host,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":" + deep + "}");
+
+        Assert.Equal(400, status);
+        Assert.Contains("-32700", body);
+    }
+
+    [Fact]
+    public async Task DuplicateKeysTakeLastValue()
+    {
+        await using TestHost host = await TestHost.StartAsync(BuildServer());
+
+        // 重复键：System.Text.Json 取最后一个（"method" → tools/list），不是解析错误。
+        (int status, string body, _) = await PostAsync(host,
+            """{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/list","params":{}}""");
+
+        Assert.Equal(200, status);
+        Assert.Contains("\"tools\"", body);
+    }
+
+    [Fact]
     public async Task ModernEnvelopeRequiresMetaAndReturns400WithoutIt()
     {
         await using TestHost host = await TestHost.StartAsync(BuildServer());

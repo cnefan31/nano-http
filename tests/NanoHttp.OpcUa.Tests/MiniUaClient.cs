@@ -24,6 +24,9 @@ internal sealed class MiniUaClient : IAsyncDisposable
     /// <summary>通道 ID（握手后可用）。</summary>
     public uint ChannelId { get; private set; }
 
+    /// <summary>测试用：改写下一条消息用的安全令牌 ID（验证无效令牌被拒）。</summary>
+    public uint TokenIdForTest { get => _tokenId; set => _tokenId = value; }
+
     /// <summary>连接并完成 HEL / OPN 握手。</summary>
     public static async Task<MiniUaClient> ConnectAsync(int port)
     {

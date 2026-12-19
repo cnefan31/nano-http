@@ -65,9 +65,16 @@ internal sealed class UaConnection
 
     // ============ 延迟响应的异步写出通道 ============
 
+    // 有界 + DropOldest：订阅通知推送是异步泵，客户端不读时不能无限堆积（内存放大）。
+    // 丢旧帧只会让客户端漏掉一次数据变化通知（订阅语义允许，下一次变化会补上）。
     private readonly System.Threading.Channels.Channel<(uint TokenId, uint RequestId, byte[] Body)> _deferred =
-        System.Threading.Channels.Channel.CreateUnbounded<(uint, uint, byte[])>(
-            new System.Threading.Channels.UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        System.Threading.Channels.Channel.CreateBounded<(uint, uint, byte[])>(
+            new System.Threading.Channels.BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest,
+            });
 
     private Task? _deferredPump;
 
@@ -421,9 +428,19 @@ internal sealed class UaConnection
         reader.ReadUInt32();            // SequenceNumber
         uint requestId = reader.ReadUInt32();
 
-        if (tokenId != _channel.TokenId && tokenId != _channel.PreviousTokenId)
+        bool tokenValid = tokenId == _channel.TokenId
+            || (tokenId == _channel.PreviousTokenId && DateTime.UtcNow <= _channel.PreviousTokenValidUntil);
+        if (!tokenValid)
         {
-            await WriteErrorAsync(OpcUaStatusCodes.BadSecureChannelIdInvalid, "安全令牌无效").ConfigureAwait(false);
+            await WriteErrorAsync(OpcUaStatusCodes.BadSecureChannelTokenUnknown, "安全令牌无效或已过期").ConfigureAwait(false);
+            return;
+        }
+
+        // 通道令牌过期：客户端必须先 Renew（OPN 请求）再用。生命周期由 CreatedAt + RevisedLifetimeMs 判定。
+        if (_channel.RevisedLifetimeMs > 0
+            && (DateTime.UtcNow - _channel.CreatedAt).TotalMilliseconds > _channel.RevisedLifetimeMs)
+        {
+            await WriteErrorAsync(OpcUaStatusCodes.BadSecureChannelTokenUnknown, "安全通道令牌已过期，需先续期").ConfigureAwait(false);
             return;
         }
 

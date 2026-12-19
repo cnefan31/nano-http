@@ -197,19 +197,6 @@ public class ProductionTests : IAsyncLifetime
         return buffer.WrittenSpan.ToArray();
     }
 
-    private static byte[] BuildPublish(params (uint SubscriptionId, uint SequenceNumber)[] acks)
-    {
-        var buffer = new ArrayBufferWriter<byte>(64);
-        var writer = new OpcUaBinaryWriter(buffer);
-        writer.WriteInt32(acks.Length);
-        foreach ((uint subscriptionId, uint sequenceNumber) in acks)
-        {
-            writer.WriteUInt32(subscriptionId);
-            writer.WriteUInt32(sequenceNumber);
-        }
-        return buffer.WrittenSpan.ToArray();
-    }
-
     private static byte[] BuildDeleteSubscriptions(OpcUaNodeId authToken, uint handle, params uint[] ids)
     {
         var buffer = new ArrayBufferWriter<byte>(64);
@@ -778,6 +765,143 @@ public class ProductionTests : IAsyncLifetime
         server.RaiseValueWrittenByClient(OpcUaNodeId.Numeric(1, 1), OpcUaVariant.FromInt32(1));
         Assert.Equal(1, count);
         await Task.CompletedTask;
+    }
+
+    // ============ 资源限额（1.4.3） ============
+
+    [Fact]
+    public async Task PendingPublishQueueIsBounded()
+    {
+        var options = new OpcUaServerOptions { Port = 0, MaxPendingPublishRequests = 3 };
+        await using var server = new OpcUaServer(options);
+        OpcUaNode process = server.AddressSpace.AddObject("P");
+        server.AddressSpace.AddVariable("V", OpcUaBuiltInType.Int32, 1, parent: process.NodeId);
+        await server.StartAsync();
+
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(server.BoundPort);
+        OpcUaNodeId token = await ActivateAsync(client);
+        // 建订阅（不挂受监视项：不会有数据变化，Publish 会一直挂着）
+        (uint subType, byte[] subResponse) = await client.SendRequestAsync(787,
+            BuildCreateSubscription(token, 40, interval: 100_000));
+        Assert.Equal(790u, subType);
+
+        static byte[] PublishWithHeader(OpcUaNodeId token, uint handle)
+        {
+            var buffer = new ArrayBufferWriter<byte>(32);
+            var writer = new OpcUaBinaryWriter(buffer);
+            MiniUaClient.WriteRequestHeader(ref writer, token, handle);
+            writer.WriteInt32(0);   // 无 ack
+            return buffer.WrittenSpan.ToArray();
+        }
+
+        // 前 3 个 Publish 被挂起（不读响应）。
+        for (int i = 0; i < 3; i++)
+        {
+            await client.SendPublishRequestAsync(PublishWithHeader(token, 40 + (uint)i));
+        }
+
+        // 第 4 个应立刻回 ServiceFault + BadTooManyPublishRequests。
+        (uint faultType, byte[] faultResponse) = await client.SendRequestAsync(826, PublishWithHeader(token, 44));
+        Assert.Equal(397u, faultType);   // ServiceFault
+        var reader = new OpcUaBinaryReader(faultResponse.AsSpan());
+        uint status = MiniUaClient.SkipResponseHeader(ref reader);
+        Assert.Equal(OpcUaStatusCodes.BadTooManyPublishRequests, status);
+    }
+
+    [Fact]
+    public async Task ContinuationPointsAreBoundedPerConnection()
+    {
+        var options = new OpcUaServerOptions { Port = 0, MaxContinuationPointsPerConnection = 1 };
+        await using var server = new OpcUaServer(options);
+        OpcUaNode root = server.AddressSpace.AddObject("R");
+        for (int i = 0; i < 4; i++)
+        {
+            server.AddressSpace.AddObject($"C{i}", parent: root.NodeId);
+        }
+        await server.StartAsync();
+
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(server.BoundPort);
+        OpcUaNodeId token = await ActivateAsync(client);
+
+        // 第一次分页：给续传点
+        (_, byte[] first) = await client.SendRequestAsync(527,
+            BuildBrowse(token, 50, root.NodeId, maxReferences: 1));
+        var r1 = new OpcUaBinaryReader(first.AsSpan());
+        MiniUaClient.SkipResponseHeader(ref r1);
+        r1.ReadInt32();
+        Assert.Equal(OpcUaStatusCodes.Good, r1.ReadUInt32());
+        byte[] cp = r1.ReadByteString() ?? [];
+        Assert.NotEmpty(cp);
+
+        // 第二次分页：续传点已满 → 回 BadNoContinuationPoints
+        (_, byte[] second) = await client.SendRequestAsync(527,
+            BuildBrowse(token, 51, root.NodeId, maxReferences: 1));
+        var r2 = new OpcUaBinaryReader(second.AsSpan());
+        MiniUaClient.SkipResponseHeader(ref r2);
+        r2.ReadInt32();
+        Assert.Equal(OpcUaStatusCodes.BadNoContinuationPoints, r2.ReadUInt32());
+    }
+
+    [Fact]
+    public async Task UserNameAuthOverPlaintextLogsWarning()
+    {
+        var captured = new List<string>();
+        var options = new OpcUaServerOptions
+        {
+            Port = 0,
+            UserName = "operator",
+            Password = "s3cret",
+            AllowAnonymous = false,
+            Logger = new CapturingLogger(captured),
+        };
+        await using var server = new OpcUaServer(options);
+        await server.StartAsync();
+
+        Assert.Contains(captured, line => line.Contains("明文", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UnknownTokenIdIsRejected()
+    {
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(_port);
+        OpcUaNodeId token = await ActivateAsync(client);
+
+        client.TokenIdForTest = 0xDEADBEEF;
+
+        await Assert.ThrowsAsync<OpcUaDecodeException>(async () =>
+            await client.SendRequestAsync(631, BuildRead(token, 61, _temperatureId)));
+    }
+
+    [Fact]
+    public async Task SecureChannelTokenExpiresAfterLifetime()
+    {
+        var options = new OpcUaServerOptions { Port = 0, SecureChannelLifetimeMilliseconds = 100 };
+        await using var server = new OpcUaServer(options);
+        OpcUaNode process = server.AddressSpace.AddObject("P");
+        server.AddressSpace.AddVariable("V", OpcUaBuiltInType.Int32, 1, parent: process.NodeId);
+        await server.StartAsync();
+
+        await using MiniUaClient client = await MiniUaClient.ConnectAsync(server.BoundPort);
+        OpcUaNodeId token = await ActivateAsync(client);
+
+        // 令牌生命周期 100ms：等它过期再发请求。
+        await Task.Delay(250);
+
+        await Assert.ThrowsAsync<OpcUaDecodeException>(async () =>
+            await client.SendRequestAsync(631, BuildRead(token, 60, _temperatureId)));
+    }
+
+    /// <summary>把日志行收进列表的极简 ILogger。</summary>
+    private sealed class CapturingLogger(List<string> lines) : Microsoft.Extensions.Logging.ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => lines.Add(formatter(state, exception));
     }
 
     // ============ 并发与超时 ============

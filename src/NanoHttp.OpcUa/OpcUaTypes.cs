@@ -197,6 +197,15 @@ public static class OpcUaStatusCodes
 
     /// <summary>BadTooManyMonitoredItems。</summary>
     public const uint BadTooManyMonitoredItems = 0x80DB0000;
+
+    /// <summary>BadTooManyPublishRequests（挂起的 Publish 请求已到上限）。</summary>
+    public const uint BadTooManyPublishRequests = 0x80780000;
+
+    /// <summary>BadNoContinuationPoints（续传点已用完）。</summary>
+    public const uint BadNoContinuationPoints = 0x804B0000;
+
+    /// <summary>BadSecureChannelTokenUnknown（安全令牌已过期或不可识别）。</summary>
+    public const uint BadSecureChannelTokenUnknown = 0x80870000;
 }
 
 /// <summary>本库会用到 OPC UA 标准节点 NodeId（命名空间 0）。</summary>

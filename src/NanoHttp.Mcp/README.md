@@ -245,7 +245,7 @@ HTTP 还要 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 三头；`server/
 dotnet run --project samples/NanoHttp.Mcp.Sample              # stdio（默认）
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --http 8092   # Streamable HTTP：POST /mcp
 dotnet run --project samples/NanoHttp.Mcp.Sample -- --selftest    # 21 项自测
-dotnet test tests/NanoHttp.Mcp.Tests                          # 31 项
+dotnet test tests/NanoHttp.Mcp.Tests                          # 33 项
 ```
 
 ---

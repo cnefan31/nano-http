@@ -28,4 +28,9 @@ internal static partial class OpcUaLogging
     /// <summary>会话创建 / 激活 / 关闭。</summary>
     [LoggerMessage(EventId = 2102, Level = LogLevel.Debug, Message = "会话 {Event}：user={User}")]
     public static partial void SessionEvent(ILogger logger, string @event, string? user);
+
+    /// <summary>明文口令告警：SecurityPolicy None 下启用用户名认证。</summary>
+    [LoggerMessage(EventId = 1104, Level = LogLevel.Warning,
+        Message = "已启用用户名认证，但安全策略是 None：用户名与口令在网络上明文传输，只能用于内网或回环。需要加密请前置 TLS 隧道")]
+    public static partial void UserNameOverPlaintext(ILogger logger);
 }

@@ -152,9 +152,18 @@ internal sealed class OpcUaSubscriptionEngine
 
         if (pending is not null)
         {
+            // 有界：客户端不再发 Publish（或 Publish 挂起队列满）时，Pendings 不能无限长。
+            // 丢最旧的一条——订阅语义允许漏通知，下一次变化会再带上来。
+            if (sub.Pending.Count >= MaxPendingNotificationsPerSubscription)
+            {
+                sub.Pending.RemoveAt(0);
+            }
             sub.Pending.Add(pending);
         }
     }
+
+    /// <summary>单订阅待发变化上限（对应 Publish 的挂起数上限，量级一致）。</summary>
+    private const int MaxPendingNotificationsPerSubscription = 256;
 
     private static bool VariantEquals(OpcUaVariant? a, OpcUaVariant? b)
     {

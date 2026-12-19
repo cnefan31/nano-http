@@ -739,13 +739,24 @@ internal sealed class ServiceDispatcher
                     : OpcUaStandardNodes.FolderType));
         }
 
-        writer.WriteStatusCode(OpcUaStatusCodes.Good);
-
         // 分页：0 表示由服务端决定（本库一页给完）；正数则按上限截断并生成续传点。
         int page = requestedMaxReferences > 0 ? requestedMaxReferences : matched.Count;
         int returned = Math.Min(page, matched.Count);
+        bool needsContinuationPoint = returned < matched.Count;
 
-        if (returned < matched.Count)
+        if (needsContinuationPoint
+            && _continuationPoints.Count >= _server.Options.MaxContinuationPointsPerConnection)
+        {
+            // 续传点已用完：整条结果只回状态码，不发引用（不写 Good 再写 Bad，只写一次）。
+            writer.WriteStatusCode(OpcUaStatusCodes.BadNoContinuationPoints);
+            writer.WriteByteString([]);
+            writer.WriteInt32(0);
+            return;
+        }
+
+        writer.WriteStatusCode(OpcUaStatusCodes.Good);
+
+        if (needsContinuationPoint)
         {
             string token = Guid.NewGuid().ToString("N");
             var state = new OpcUaContinuationPoint { Remaining = matched, Index = returned };
@@ -1218,6 +1229,12 @@ internal sealed class ServiceDispatcher
         if (Session!.Subscriptions.Count == 0)
         {
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadNoSubscription);
+        }
+
+        // 挂起队列有上限：客户端只发 Publish 不消费会让列表无限长（内存放大）。
+        if (Session.PendingPublishes.Count >= _server.Options.MaxPendingPublishRequests)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyPublishRequests);
         }
 
         // 挂起：由订阅引擎在数据变化或保活到期时写出响应。

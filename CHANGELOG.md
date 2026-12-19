@@ -28,6 +28,33 @@
   （`Action<OpcUaNodeId, OpcUaVariant>`），用于把外部写入桥回应用自己的状态层；
   `RaiseValueWrittenByClient` 供宿主自定义写路径显式触发。服务端自己 `UpdateValue` 不触发（避免回环）。
 
+### 加固（按 2026-12-19 评估报告 §4 复核后落地）
+
+- **挂起 Publish 队列上限**：`MaxPendingPublishRequests`（默认 64）。此前 `Session.PendingPublishes`
+  是无界 `List`，客户端只发 Publish 不消费可把内存撑爆；超出后回 `BadTooManyPublishRequests`。
+- **订阅待发变化上限**：单订阅 `Pending` 最多 256 条，超出丢最旧（订阅语义允许漏通知）。
+- **延迟响应写出通道改为有界**（256，`DropOldest`）：`UaConnection._deferred` 原为 `CreateUnbounded`，
+  客户端不读时无限堆积；丢旧帧只漏一次变化通知，下次变化会补上。
+- **Browse 续传点上限**：`MaxContinuationPointsPerConnection`（默认 64）→ 超出回 `BadNoContinuationPoints`。
+- **通道令牌过期**：`SecureChannelLifetimeMilliseconds` 此前只写进 OPN 响应、从不校验；
+  现在过期请求回 `BadSecureChannelTokenUnknown`，需先 OPN Renew。
+- **旧令牌窗口**：续期后的 `PreviousTokenId` 只在 `PreviousTokenWindowMilliseconds`（默认 300 000）内有效，
+  此前"直到下一次 Renew"= 重放窗口无界。
+- **用户名认证明文告警**：`UserName` 非空时启动打一条 Warning（SecurityPolicy None 下口令明文传输）。
+- 新增状态码常量：`BadTooManyPublishRequests`(0x80780000)、`BadNoContinuationPoints`(0x804B0000)、
+  `BadSecureChannelTokenUnknown`(0x80870000)。
+- 测试 137 → 142（挂起队列上限、续传点上限、令牌过期、明文告警、未知令牌 5 项）。
+- 覆盖率：行 90.6% / 分支 75.9%（加固前 90.9% / 76.2%——新增分支的防御路径多数是命中不了的失败路径）。
+
+### 文档
+
+- `SECURITY.md` 支持范围：最新 minor 线 1.2.x → 1.4.x。
+- 根 README 发布状态改为两张表（已发布 1.3.0 / 待打 tag 1.4.2）。
+- `CHANGELOG` 1.3.0 的 MCP 测试数 22 → 31（实际 `[Fact]` 数，从 1.3.0 起就是 31）。
+- `docs/REVIEW-2026-12-15.md` 头部加范围说明：只覆盖 1.2.0。
+- MCP 测试 31 → 33（深层嵌套 JSON 400 + 重复键取后值），补齐 `HttpTransportTests`。
+  `JsonDocument` 默认 MaxDepth=64，200 层嵌套被拒（返回 `-32700`，不栈溢出）。
+
 ### 备注
 
 - Launcher 在 `samples/`（与其它示例并列），已加入 `NanoHttp.slnx`。
@@ -149,7 +176,7 @@ asyncua 2.2.0：订阅收到 `datachange_notification`、150KB 大 payload 读�
 - **工具结果**：`content` 支持 text / image / audio / resource_link / 嵌入式 resource，
   外加 `structuredContent` 与 `isError`；工具注释（readOnly/destructive/idempotent/openWorld）。
 - **示例与测试**：`samples/NanoHttp.Mcp.Sample`（stdio / `--http` / `--selftest` 21 项自测）、
-  `tests/NanoHttp.Mcp.Tests`（22 项，含 HTTP 传输、会话、Origin、错误码、订阅流）。
+  `tests/NanoHttp.Mcp.Tests`（31 项，含 HTTP 传输、会话、Origin、错误码、订阅流）。
 - **文档**：`docs/MCP.md`（能力矩阵、双时代协议、传输、错误码、边界）。
 
 ### 外部验证
