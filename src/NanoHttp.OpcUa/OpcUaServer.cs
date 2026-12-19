@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using NanoHttp.OpcUa.Encoding;
+using NanoHttp.OpcUa.Services;
 using NanoHttp.OpcUa.Transport;
 
 namespace NanoHttp.OpcUa;
@@ -29,6 +30,8 @@ public sealed class OpcUaServer : IAsyncDisposable
     private uint _nextTokenId = 1;
     private long _connectionCount;
     private DateTime _startTime = DateTime.UtcNow;
+    private OpcUaSubscriptionEngine? _subscriptionEngine;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, UaConnection> _activeConnections = new();
 
     /// <summary>用选项构造。</summary>
     public OpcUaServer(OpcUaServerOptions? options = null)
@@ -70,6 +73,8 @@ public sealed class OpcUaServer : IAsyncDisposable
         _listener = socket;
         BoundPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
         _startTime = DateTime.UtcNow;
+        _subscriptionEngine = new OpcUaSubscriptionEngine(this);
+        _subscriptionEngine.Start();
         _acceptLoop = AcceptLoopAsync(socket, _stopCts.Token);
         await Task.CompletedTask.ConfigureAwait(false);
     }
@@ -94,6 +99,19 @@ public sealed class OpcUaServer : IAsyncDisposable
         _stopCts.Cancel();
         try { _listener.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
         _listener = null;
+
+        if (_subscriptionEngine is not null)
+        {
+            await _subscriptionEngine.StopAsync().ConfigureAwait(false);
+            _subscriptionEngine = null;
+        }
+
+        // 关闭所有活跃连接，避免停机后连接悬挂。
+        foreach (UaConnection connection in _activeConnections.Values)
+        {
+            connection.Abort();
+            _activeConnections.TryRemove(connection.ConnectionId, out _);
+        }
 
         if (_acceptLoop is not null)
         {
@@ -151,6 +169,7 @@ public sealed class OpcUaServer : IAsyncDisposable
         Interlocked.Increment(ref _connectionCount);
         using var stream = new NetworkStream(socket, ownsSocket: true);
         var connection = new UaConnection(this, stream, ct);
+        _activeConnections[connection.ConnectionId] = connection;
         try
         {
             await connection.RunAsync().ConfigureAwait(false);
@@ -158,12 +177,23 @@ public sealed class OpcUaServer : IAsyncDisposable
         catch (OperationCanceledException) { }
         catch (IOException) { }
         catch (SocketException) { }
+        catch (ObjectDisposedException) { }
         finally
         {
+            _activeConnections.TryRemove(connection.ConnectionId, out _);
             Interlocked.Decrement(ref _connectionCount);
             connection.Cleanup();
         }
     }
+
+    /// <summary>当前所有会话的快照（订阅引擎遍历用）。</summary>
+    internal IReadOnlyList<SessionState> GetSessions()
+    {
+        lock (_stateLock) return _sessions.Values.ToList();
+    }
+
+    /// <summary>订阅引擎。</summary>
+    internal OpcUaSubscriptionEngine? SubscriptionEngine => _subscriptionEngine;
 
     // ============ 通道 / 会话状态 ============
 
@@ -171,6 +201,9 @@ public sealed class OpcUaServer : IAsyncDisposable
     {
         public uint ChannelId { get; init; }
         public uint TokenId { get; set; }
+
+        /// <summary>上一个 TokenId（Renew 后仍接受旧令牌，直到下一次 Renew）。</summary>
+        public uint PreviousTokenId { get; set; }
         public DateTime CreatedAt { get; set; }
         public uint RevisedLifetimeMs { get; set; }
         public string EndpointUrl { get; set; } = string.Empty;
@@ -183,6 +216,15 @@ public sealed class OpcUaServer : IAsyncDisposable
         public string? UserName { get; set; }
         public bool Activated { get; set; }
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+
+        /// <summary>本会话的订阅（随会话销毁）。</summary>
+        public List<OpcUaSubscription> Subscriptions { get; } = new();
+
+        /// <summary>挂起等待响应的 Publish 请求（FIFO）。</summary>
+        public List<OpcUaPendingPublish> PendingPublishes { get; } = new();
+
+        /// <summary>本会话绑定的连接（延迟响应 Publish 时写出）。</summary>
+        public UaConnection? Connection { get; set; }
     }
 
     internal ChannelState CreateChannel(string endpointUrl)
@@ -210,6 +252,7 @@ public sealed class OpcUaServer : IAsyncDisposable
         lock (_stateLock)
         {
             if (!_channels.TryGetValue(channelId, out ChannelState? channel)) return null;
+            channel.PreviousTokenId = channel.TokenId;
             channel.TokenId = _nextTokenId++;
             channel.CreatedAt = DateTime.UtcNow;
             channel.RevisedLifetimeMs = _options.SecureChannelLifetimeMilliseconds;

@@ -23,25 +23,68 @@ internal sealed class ServiceDispatcher
         set => _connection.Session = value;
     }
 
-    /// <summary>分发一个服务请求，返回响应体字节。</summary>
+    /// <summary>校验请求头里的 AuthenticationToken 是否属于已激活的本连接会话。</summary>
+    private uint RequireSession(in RequestHeaderInfo header)
+    {
+        if (Session is null) return OpcUaStatusCodes.BadSessionIdInvalid;
+        if (!Session.Activated) return OpcUaStatusCodes.BadSessionNotActivated;
+        if (!Session.AuthenticationToken.Equals(header.AuthenticationToken))
+        {
+            return OpcUaStatusCodes.BadSessionIdInvalid;
+        }
+        Session.UpdatedAt = DateTime.UtcNow;   // 续期（超时回收靠它）
+        return OpcUaStatusCodes.Good;
+    }
+
+    /// <summary>分发一个服务请求，返回响应体字节。解码失败一律回 ServiceFault，不炸连接。</summary>
     public byte[] Dispatch(OpcUaNodeId typeId, ReadOnlySpan<byte> body)
     {
         uint id = typeId.IsString ? 0 : typeId.NumericIdentifier;
 
-        return id switch
+        // 先拿到 RequestHandle，任何失败路径都要能回 ServiceFault（带正确的 handle）。
+        uint requestHandle;
+        try
         {
-            428 => HandleGetEndpoints(body),          // GetEndpointsRequest
-            422 => HandleFindServers(body),           // FindServersRequest
-            461 => HandleCreateSession(body),         // CreateSessionRequest
-            467 => HandleActivateSession(body),       // ActivateSessionRequest
-            473 => HandleCloseSession(body),          // CloseSessionRequest
-            631 => HandleRead(body),                  // ReadRequest
-            673 => HandleWrite(body),                 // WriteRequest
-            527 => HandleBrowse(body),                // BrowseRequest
-            554 => HandleTranslateBrowsePaths(body),  // TranslateBrowsePathsToNodeIdsRequest
-            _ => FaultFromBody(body, OpcUaStatusCodes.BadServiceUnsupported),
-        };
+            var probe = new OpcUaBinaryReader(body);
+            requestHandle = ReadRequestHeader(ref probe).RequestHandle;
+        }
+        catch (OpcUaDecodeException)
+        {
+            return FaultResponse(0, OpcUaStatusCodes.BadDecodingError);
+        }
+
+        try
+        {
+            return id switch
+            {
+                428 => HandleGetEndpoints(body),          // GetEndpointsRequest
+                422 => HandleFindServers(body),           // FindServersRequest
+                461 => HandleCreateSession(body),         // CreateSessionRequest
+                467 => HandleActivateSession(body),       // ActivateSessionRequest
+                473 => HandleCloseSession(body),          // CloseSessionRequest
+                631 => HandleRead(body),                  // ReadRequest
+                673 => HandleWrite(body),                 // WriteRequest
+                527 => HandleBrowse(body),                // BrowseRequest
+                533 => HandleBrowseNext(body),            // BrowseNextRequest
+                554 => HandleTranslateBrowsePaths(body),  // TranslateBrowsePathsToNodeIdsRequest
+                787 => HandleCreateSubscription(body),    // CreateSubscriptionRequest
+                793 => HandleModifySubscription(body),    // ModifySubscriptionRequest
+                799 => HandleSetPublishingMode(body),     // SetPublishingModeRequest
+                847 => HandleDeleteSubscriptions(body),   // DeleteSubscriptionsRequest
+                751 => HandleCreateMonitoredItems(body),  // CreateMonitoredItemsRequest
+                763 => HandleModifyMonitoredItems(body),  // ModifyMonitoredItemsRequest
+                781 => HandleDeleteMonitoredItems(body),  // DeleteMonitoredItemsRequest
+                826 => HandlePublish(body),               // PublishRequest
+                832 => HandleRepublish(body),             // RepublishRequest
+                _ => FaultFromBody(body, OpcUaStatusCodes.BadServiceUnsupported),
+            };
+        }
+        catch (OpcUaDecodeException)
+        {
+            return FaultResponse(requestHandle, OpcUaStatusCodes.BadDecodingError);
+        }
     }
+
 
     // ============ 通用：请求头/响应头 ============
 
@@ -135,7 +178,16 @@ internal sealed class ServiceDispatcher
         writer.WriteNullableByteString(null);              // ServerCertificate
         writer.WriteUInt32(1);                             // SecurityMode = None
         writer.WriteString(_server.Options.SecurityPolicyUri);
-        writer.WriteInt32(1);                              // UserIdentityTokens
+        bool hasUserAuth = !string.IsNullOrEmpty(_server.Options.UserName);
+        writer.WriteInt32(hasUserAuth ? 2 : 1);            // UserIdentityTokens
+        if (hasUserAuth)
+        {
+            writer.WriteString("username");                // PolicyId
+            writer.WriteUInt32(1);                         // TokenType = UserName
+            writer.WriteString(null);                      // IssuedTokenType
+            writer.WriteString(null);                      // IssuerEndpointUrl
+            writer.WriteString(null);                      // SecurityPolicyUri（继承端点）
+        }
         writer.WriteString("anonymous");                   // PolicyId
         writer.WriteUInt32(0);                             // TokenType = Anonymous
         writer.WriteString(null);                          // IssuedTokenType
@@ -237,7 +289,29 @@ internal sealed class ServiceDispatcher
 
         SkipStringArray(ref reader);      // LocaleIds
 
-        string? policyId = reader.ReadIdentityTokenPolicyId();
+        // UserIdentityToken：读 TypeId + 体，解出用户身份。
+        (OpcUaNodeId tokenTypeId, bool tokenHasBody, int tokenLength) = reader.ReadExtensionObjectHeader();
+        string? userName = null;
+        string? password = null;
+
+        if (tokenHasBody)
+        {
+            int end = reader.Position + tokenLength;
+            try
+            {
+                if (tokenTypeId.IsString == false && tokenTypeId.NumericIdentifier == 324)   // UserNameIdentityToken
+                {
+                    userName = reader.ReadString();
+                    byte[]? passwordBytes = reader.ReadByteString();
+                    password = passwordBytes is null ? null : System.Text.Encoding.UTF8.GetString(passwordBytes);
+                    reader.ReadString();      // EncryptionAlgorithm
+                }
+                // 321=AnonymousIdentityToken：PolicyId 一个 String
+            }
+            catch (OpcUaDecodeException) { /* 忽略畸形 token，按匿名处理 */ }
+            reader.Position = end;
+        }
+
         reader.ReadString();              // UserTokenSignature.Algorithm
         reader.ReadByteString();          // UserTokenSignature.Signature
 
@@ -246,13 +320,19 @@ internal sealed class ServiceDispatcher
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSessionIdInvalid);
         }
 
-        if (!_server.ValidateUser(null, null))
+        if (!Session.AuthenticationToken.Equals(header.AuthenticationToken))
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSessionIdInvalid);
+        }
+
+        if (!_server.ValidateUser(userName, password))
         {
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadUserAccessDenied);
         }
-        _ = policyId;
 
         Session.Activated = true;
+        Session.UserName = userName;
+        Session.Connection = _connection;
 
         var output = new ArrayBufferWriter<byte>(32);
         var writer = new OpcUaBinaryWriter(output);
@@ -270,7 +350,14 @@ internal sealed class ServiceDispatcher
         RequestHeaderInfo header = ReadRequestHeader(ref reader);
         reader.ReadBoolean();             // DeleteSubscriptions
 
-        if (Session is not null) _server.RemoveSession(Session.AuthenticationToken);
+        if (Session is not null)
+        {
+            foreach (OpcUaSubscription sub in Session.Subscriptions) sub.Deleted = true;
+            Session.Subscriptions.Clear();
+            Session.PendingPublishes.Clear();
+            Session.Connection = null;
+            _server.RemoveSession(Session.AuthenticationToken);
+        }
         Session = null;
 
         var output = new ArrayBufferWriter<byte>(32);
@@ -294,6 +381,14 @@ internal sealed class ServiceDispatcher
         if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
         {
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint sessionStatus = RequireSession(header);
+        if (sessionStatus != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, sessionStatus);
+
+        if (timestampsToReturn > 3)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTimestampsToReturnInvalid);
         }
 
         _server.RefreshCurrentTime();
@@ -345,21 +440,28 @@ internal sealed class ServiceDispatcher
 
         return attributeId switch
         {
-            1 => FromString(target.NodeId.ToString()),                       // NodeId
-            2 => FromInt32((int)target.NodeClass),                          // NodeClass
-            3 => FromQualifiedName(target.BrowseName),                      // BrowseName
+            1 => FromNodeId(target.NodeId),                                  // NodeId（Variant 类型 NodeId）
+            2 => FromInt32((int)target.NodeClass),                           // NodeClass
+            3 => FromQualifiedName(target.BrowseName),                       // BrowseName（QualifiedName）
             4 => FromLocalizedText(new OpcUaLocalizedText(target.DisplayName ?? target.BrowseName.Name)),  // DisplayName
             5 => FromLocalizedText(new OpcUaLocalizedText(target.Description ?? string.Empty)),            // Description
             13 => OpcUaDataValue.Bad(OpcUaStatusCodes.BadAttributeIdInvalid),
-            14 => FromNodeId(OpcUaStandardNodes.DataTypeOf(target.DataType)),  // DataType
-            15 => FromInt32(-1),                                            // ValueRank（标量）
-            16 => FromInt32Array([]),                                       // ArrayDimensions
-            17 => FromByte(0x03),                                           // AccessLevel（可读+可写）
-            18 => FromByte(0x03),                                           // UserAccessLevel
-            19 => FromDouble(0),                                            // MinimumSamplingInterval
-            20 => FromBoolean(false),                                       // Historizing
+            14 => FromNodeId(OpcUaStandardNodes.DataTypeOf(target.DataType)),  // DataType（NodeId）
+            15 => FromInt32(-1),                                             // ValueRank（标量）
+            16 => FromInt32Array([]),                                        // ArrayDimensions
+            17 => FromByte(AccessLevelOf(target)),                           // AccessLevel
+            18 => FromByte(AccessLevelOf(target)),                           // UserAccessLevel
+            19 => FromDouble(0),                                             // MinimumSamplingInterval
+            20 => FromBoolean(false),                                        // Historizing
             _ => OpcUaDataValue.Bad(OpcUaStatusCodes.BadAttributeIdInvalid),
         };
+    }
+
+    /// <summary>AccessLevel：bit0=CurrentRead（1），bit1=CurrentWrite（2）。</summary>
+    private static byte AccessLevelOf(OpcUaNode node)
+    {
+        if (node.NodeClass != OpcUaNodeClass.Variable) return 0;
+        return (byte)(node.Writable ? 0x03 : 0x01);
     }
 
     private static OpcUaDataValue FromString(string value) => OpcUaDataValue.Of(OpcUaVariant.FromString(value));
@@ -370,13 +472,13 @@ internal sealed class ServiceDispatcher
     private static OpcUaDataValue FromInt32Array(int[] value) => OpcUaDataValue.Of(OpcUaVariant.FromArray(OpcUaBuiltInType.Int32, value));
 
     private static OpcUaDataValue FromNodeId(OpcUaNodeId nodeId) =>
-        OpcUaDataValue.Of(OpcUaVariant.FromString(nodeId.ToString()));
+        OpcUaDataValue.Of(OpcUaVariant.FromNodeId(nodeId));
 
     private static OpcUaDataValue FromQualifiedName(OpcUaQualifiedName name) =>
-        OpcUaDataValue.Of(OpcUaVariant.FromString($"{name.NamespaceIndex}:{name.Name}"));
+        OpcUaDataValue.Of(OpcUaVariant.FromQualifiedName(name));
 
     private static OpcUaDataValue FromLocalizedText(OpcUaLocalizedText text) =>
-        OpcUaDataValue.Of(OpcUaVariant.FromString(text.Text));
+        OpcUaDataValue.Of(OpcUaVariant.FromLocalizedText(text));
 
     // ============ Write ============
 
@@ -390,6 +492,9 @@ internal sealed class ServiceDispatcher
         {
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
         }
+
+        uint sessionStatus = RequireSession(header);
+        if (sessionStatus != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, sessionStatus);
 
         var output = new ArrayBufferWriter<byte>(256);
         var writer = new OpcUaBinaryWriter(output);
@@ -428,6 +533,10 @@ internal sealed class ServiceDispatcher
 
     // ============ Browse ============
 
+
+    /// <summary>本连接有效的续传点（挂在连接上，跨请求存活）。</summary>
+    private Dictionary<string, OpcUaContinuationPoint> _continuationPoints => _connection.ContinuationPoints;
+
     private byte[] HandleBrowse(ReadOnlySpan<byte> body)
     {
         var reader = new OpcUaBinaryReader(body);
@@ -445,6 +554,9 @@ internal sealed class ServiceDispatcher
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
         }
 
+        uint sessionStatus = RequireSession(header);
+        if (sessionStatus != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, sessionStatus);
+
         var output = new ArrayBufferWriter<byte>(512);
         var writer = new OpcUaBinaryWriter(output);
         writer.WriteNodeId(OpcUaNodeId.Numeric(0, 530));   // BrowseResponse
@@ -457,17 +569,107 @@ internal sealed class ServiceDispatcher
             uint browseDirection = reader.ReadUInt32();
             OpcUaNodeId referenceTypeId = reader.ReadNodeId();
             reader.ReadBoolean();     // IncludeSubtypes
-            reader.ReadUInt32();      // NodeClassMask
+            uint nodeClassMask = reader.ReadUInt32();
             reader.ReadUInt32();      // ResultMask
 
-            WriteBrowseResult(ref writer, nodeId, browseDirection, referenceTypeId);
+            WriteBrowseResult(ref writer, nodeId, browseDirection, referenceTypeId, nodeClassMask, requestedMaxReferences);
         }
 
         writer.WriteInt32(0);         // DiagnosticInfos
         return output.WrittenSpan.ToArray();
     }
 
-    private void WriteBrowseResult(ref OpcUaBinaryWriter writer, OpcUaNodeId nodeId, uint browseDirection, OpcUaNodeId referenceTypeId)
+    /// <summary>BrowseNext：按续传点返回剩余引用。</summary>
+    private byte[] HandleBrowseNext(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        bool releaseContinuationPoints = reader.ReadBoolean();
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint sessionStatus = RequireSession(header);
+        if (sessionStatus != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, sessionStatus);
+
+        var output = new ArrayBufferWriter<byte>(512);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 536));   // BrowseNextResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            byte[]? continuationPoint = reader.ReadByteString();
+            string key = continuationPoint is null ? string.Empty : Convert.ToHexString(continuationPoint);
+
+            if (string.IsNullOrEmpty(key) || !_continuationPoints.TryGetValue(key, out OpcUaContinuationPoint? state))
+            {
+                writer.WriteStatusCode(OpcUaStatusCodes.BadContinuationPointInvalid);
+                writer.WriteByteString([]);
+                writer.WriteInt32(0);
+                continue;
+            }
+
+            if (releaseContinuationPoints)
+            {
+                _continuationPoints.Remove(key);
+                writer.WriteStatusCode(OpcUaStatusCodes.Good);
+                writer.WriteByteString([]);
+                writer.WriteInt32(0);
+                continue;
+            }
+
+            const int defaultPage = 1000;
+            int take = Math.Min(defaultPage, state.Remaining.Count - state.Index);
+            bool hasMore = state.Index + take < state.Remaining.Count;
+
+            writer.WriteStatusCode(OpcUaStatusCodes.Good);
+            if (hasMore)
+            {
+                writer.WriteByteString(continuationPoint!);
+            }
+            else
+            {
+                _continuationPoints.Remove(key);
+                writer.WriteByteString([]);
+            }
+
+            writer.WriteInt32(take);
+            for (int r = 0; r < take; r++)
+            {
+                OpcUaReference reference = state.Remaining[state.Index + r];
+                WriteReferenceDescription(ref writer, reference);
+            }
+
+            state.Index += take;
+        }
+
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private static void WriteReferenceDescription(ref OpcUaBinaryWriter writer, OpcUaReference reference)
+    {
+        writer.WriteNodeId(reference.RefTypeId);
+        writer.WriteBoolean(reference.IsForward);
+        writer.WriteExpandedNodeId(reference.TargetId);
+        writer.WriteQualifiedName(reference.BrowseName);
+        writer.WriteLocalizedText(new OpcUaLocalizedText(reference.DisplayName));
+        writer.WriteUInt32(reference.NodeClass);
+        writer.WriteExpandedNodeId(reference.TypeDefinition);
+    }
+
+    private void WriteBrowseResult(
+        ref OpcUaBinaryWriter writer,
+        OpcUaNodeId nodeId,
+        uint browseDirection,
+        OpcUaNodeId referenceTypeId,
+        uint nodeClassMask,
+        int requestedMaxReferences)
     {
         OpcUaNode? node = _space.TryGetNode(nodeId);
         if (node is null)
@@ -475,6 +677,14 @@ internal sealed class ServiceDispatcher
             writer.WriteStatusCode(OpcUaStatusCodes.BadNodeIdUnknown);
             writer.WriteByteString([]);     // ContinuationPoint
             writer.WriteInt32(0);           // References
+            return;
+        }
+
+        if (browseDirection > 2)
+        {
+            writer.WriteStatusCode(OpcUaStatusCodes.BadBrowseDirectionInvalid);
+            writer.WriteByteString([]);
+            writer.WriteInt32(0);
             return;
         }
 
@@ -510,26 +720,46 @@ internal sealed class ServiceDispatcher
             return referenceTypeId.Equals(refType);
         }
 
-        var matched = new List<(OpcUaNodeId RefTypeId, bool IsForward, OpcUaNode Target)>(refs.Count);
+        var matched = new List<OpcUaReference>(refs.Count);
         foreach ((OpcUaNodeId refType, bool isForward, OpcUaNode target) in refs)
         {
-            if (typeMatches(refType)) matched.Add((refType, isForward, target));
+            if (!typeMatches(refType)) continue;
+            if (nodeClassMask != 0 && ((uint)target.NodeClass & nodeClassMask) == 0) continue;
+
+            matched.Add(new OpcUaReference(
+                refType,
+                isForward,
+                target.NodeId,
+                target.BrowseName,
+                target.DisplayName ?? target.BrowseName.Name,
+                (uint)target.NodeClass,
+                target.NodeClass == OpcUaNodeClass.Variable
+                    ? OpcUaStandardNodes.BaseDataVariableType
+                    : OpcUaStandardNodes.FolderType));
         }
 
         writer.WriteStatusCode(OpcUaStatusCodes.Good);
-        writer.WriteByteString([]);        // ContinuationPoint（不分页）
-        writer.WriteInt32(matched.Count);
-        foreach ((OpcUaNodeId refType, bool isForward, OpcUaNode target) in matched)
+
+        // 分页：0 表示由服务端决定（本库一页给完）；正数则按上限截断并生成续传点。
+        int page = requestedMaxReferences > 0 ? requestedMaxReferences : matched.Count;
+        int returned = Math.Min(page, matched.Count);
+
+        if (returned < matched.Count)
         {
-            writer.WriteNodeId(refType);
-            writer.WriteBoolean(isForward);
-            writer.WriteExpandedNodeId(target.NodeId);
-            writer.WriteQualifiedName(target.BrowseName);
-            writer.WriteLocalizedText(new OpcUaLocalizedText(target.DisplayName ?? target.BrowseName.Name));
-            writer.WriteUInt32((uint)target.NodeClass);
-            writer.WriteExpandedNodeId(target.NodeClass == OpcUaNodeClass.Variable
-                ? OpcUaStandardNodes.BaseDataVariableType
-                : OpcUaStandardNodes.FolderType);
+            string token = Guid.NewGuid().ToString("N");
+            var state = new OpcUaContinuationPoint { Remaining = matched, Index = returned };
+            _continuationPoints[token.ToUpperInvariant()] = state;
+            writer.WriteByteString(Convert.FromHexString(token));
+        }
+        else
+        {
+            writer.WriteByteString([]);
+        }
+
+        writer.WriteInt32(returned);
+        for (int i = 0; i < returned; i++)
+        {
+            WriteReferenceDescription(ref writer, matched[i]);
         }
     }
 
@@ -545,6 +775,9 @@ internal sealed class ServiceDispatcher
         {
             return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
         }
+
+        uint sessionStatus = RequireSession(header);
+        if (sessionStatus != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, sessionStatus);
 
         var output = new ArrayBufferWriter<byte>(256);
         var writer = new OpcUaBinaryWriter(output);
@@ -598,5 +831,451 @@ internal sealed class ServiceDispatcher
 
         writer.WriteInt32(0);             // DiagnosticInfos
         return output.WrittenSpan.ToArray();
+    }
+
+    // ============ 订阅（Part 4 §5.13） ============
+
+    private OpcUaSubscription? FindSubscription(uint subscriptionId)
+    {
+        if (Session is null) return null;
+        foreach (OpcUaSubscription sub in Session.Subscriptions)
+        {
+            if (sub.Id == subscriptionId && !sub.Deleted) return sub;
+        }
+        return null;
+    }
+
+    private byte[] HandleCreateSubscription(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        double requestedPublishingInterval = reader.ReadDouble();
+        uint requestedLifetimeCount = reader.ReadUInt32();
+        uint requestedMaxKeepAliveCount = reader.ReadUInt32();
+        uint maxNotificationsPerPublish = reader.ReadUInt32();
+        bool publishingEnabled = reader.ReadBoolean();
+        byte priority = reader.ReadByte();
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        if (Session!.Subscriptions.Count >= _server.Options.MaxSubscriptionsPerSession)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManySubscriptions);
+        }
+
+        double interval = requestedPublishingInterval > 0 ? requestedPublishingInterval : 100;
+        uint lifetime = requestedLifetimeCount > 0 ? requestedLifetimeCount : 60;
+        uint keepAlive = requestedMaxKeepAliveCount > 0 ? requestedMaxKeepAliveCount : 10;
+        if (keepAlive > lifetime) keepAlive = lifetime;
+
+        var sub = new OpcUaSubscription
+        {
+            Id = _server.SubscriptionEngine!.NextSubscriptionId(),
+            PublishingIntervalMs = interval,
+            LifetimeCount = lifetime,
+            MaxKeepAliveCount = keepAlive,
+            MaxNotificationsPerPublish = maxNotificationsPerPublish,
+            PublishingEnabled = publishingEnabled,
+            Priority = priority,
+            LastPublishAt = DateTime.UtcNow,
+            LastSampleAt = DateTime.UtcNow,
+        };
+        Session.Subscriptions.Add(sub);
+
+        var output = new ArrayBufferWriter<byte>(64);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 790));   // CreateSubscriptionResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteUInt32(sub.Id);
+        writer.WriteDouble(interval);
+        writer.WriteUInt32(lifetime);
+        writer.WriteUInt32(keepAlive);
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleModifySubscription(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        uint subscriptionId = reader.ReadUInt32();
+        double requestedPublishingInterval = reader.ReadDouble();
+        uint requestedLifetimeCount = reader.ReadUInt32();
+        uint requestedMaxKeepAliveCount = reader.ReadUInt32();
+        uint maxNotificationsPerPublish = reader.ReadUInt32();
+        reader.ReadByte();   // Priority
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        OpcUaSubscription? sub = FindSubscription(subscriptionId);
+        if (sub is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSubscriptionIdInvalid);
+
+        if (requestedPublishingInterval > 0) sub.PublishingIntervalMs = requestedPublishingInterval;
+        if (requestedLifetimeCount > 0) sub.LifetimeCount = requestedLifetimeCount;
+        if (requestedMaxKeepAliveCount > 0) sub.MaxKeepAliveCount = requestedMaxKeepAliveCount;
+        sub.MaxNotificationsPerPublish = maxNotificationsPerPublish;
+
+        var output = new ArrayBufferWriter<byte>(64);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 796));   // ModifySubscriptionResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteDouble(sub.PublishingIntervalMs);
+        writer.WriteUInt32(sub.LifetimeCount);
+        writer.WriteUInt32(sub.MaxKeepAliveCount);
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleSetPublishingMode(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        bool publishingEnabled = reader.ReadBoolean();
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        var output = new ArrayBufferWriter<byte>(64);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 802));   // SetPublishingModeResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            uint subscriptionId = reader.ReadUInt32();
+            OpcUaSubscription? sub = FindSubscription(subscriptionId);
+            if (sub is null)
+            {
+                writer.WriteStatusCode(OpcUaStatusCodes.BadSubscriptionIdInvalid);
+                continue;
+            }
+            sub.PublishingEnabled = publishingEnabled;
+            writer.WriteStatusCode(OpcUaStatusCodes.Good);
+        }
+
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleDeleteSubscriptions(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        var output = new ArrayBufferWriter<byte>(64);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 850));   // DeleteSubscriptionsResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            uint subscriptionId = reader.ReadUInt32();
+            OpcUaSubscription? sub = FindSubscription(subscriptionId);
+            if (sub is null)
+            {
+                writer.WriteStatusCode(OpcUaStatusCodes.BadSubscriptionIdInvalid);
+                continue;
+            }
+            sub.Deleted = true;
+            Session!.Subscriptions.Remove(sub);
+            Session.PendingPublishes.RemoveAll(p => p.Acks.Any(a => a.SubscriptionId == subscriptionId));
+            writer.WriteStatusCode(OpcUaStatusCodes.Good);
+        }
+
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleCreateMonitoredItems(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        uint subscriptionId = reader.ReadUInt32();
+        reader.ReadUInt32();     // TimestampsToReturn
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        OpcUaSubscription? sub = FindSubscription(subscriptionId);
+        if (sub is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSubscriptionIdInvalid);
+
+        var results = new List<(uint Status, uint Id, double Sampling, uint Queue)>(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            OpcUaNodeId nodeId = reader.ReadNodeId();
+            uint attributeId = reader.ReadUInt32();
+            reader.ReadString();          // IndexRange
+            reader.ReadQualifiedName();   // DataEncoding
+            uint monitoringMode = reader.ReadUInt32();
+            uint clientHandle = reader.ReadUInt32();
+            double samplingInterval = reader.ReadDouble();
+            reader.ReadNodeId();          // Filter.TypeId
+            reader.ReadByte();            // Filter encoding
+            uint queueSize = reader.ReadUInt32();
+            reader.ReadBoolean();         // DiscardOldest
+
+            OpcUaNode? node = _server.AddressSpace.TryGetNode(nodeId);
+            uint itemStatus;
+            if (node is null) itemStatus = OpcUaStatusCodes.BadNodeIdUnknown;
+            else if (attributeId != 13) itemStatus = OpcUaStatusCodes.BadAttributeIdInvalid;
+            else if (node.NodeClass != OpcUaNodeClass.Variable) itemStatus = OpcUaStatusCodes.BadAttributeIdInvalid;
+            else itemStatus = OpcUaStatusCodes.Good;
+
+            if (itemStatus != OpcUaStatusCodes.Good)
+            {
+                results.Add((itemStatus, 0, 0, 0));
+                continue;
+            }
+
+            uint id = _server.SubscriptionEngine!.NextMonitoredItemId();
+            double revisedSampling = samplingInterval > 0 ? samplingInterval : sub.PublishingIntervalMs;
+            sub.Items.Add(new OpcUaMonitoredItem
+            {
+                Id = id,
+                ClientHandle = clientHandle,
+                NodeId = nodeId,
+                AttributeId = attributeId,
+                SamplingIntervalMs = revisedSampling,
+                QueueSize = queueSize,
+                MonitoringMode = monitoringMode,
+            });
+            results.Add((OpcUaStatusCodes.Good, id, revisedSampling, queueSize == 0 ? 1 : queueSize));
+        }
+
+        var output = new ArrayBufferWriter<byte>(256);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 754));   // CreateMonitoredItemsResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(results.Count);
+        foreach ((uint itemStatus, uint id, double sampling, uint queue) in results)
+        {
+            writer.WriteStatusCode(itemStatus);
+            writer.WriteUInt32(id);
+            writer.WriteDouble(sampling);
+            writer.WriteUInt32(queue);
+            writer.WriteEmptyExtensionObject();   // FilterResult
+        }
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleModifyMonitoredItems(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        uint subscriptionId = reader.ReadUInt32();
+        reader.ReadUInt32();     // TimestampsToReturn
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        OpcUaSubscription? sub = FindSubscription(subscriptionId);
+        if (sub is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSubscriptionIdInvalid);
+
+        var output = new ArrayBufferWriter<byte>(128);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 766));   // ModifyMonitoredItemsResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            uint monitoredItemId = reader.ReadUInt32();
+            reader.ReadUInt32();          // ClientHandle
+            double samplingInterval = reader.ReadDouble();
+            reader.ReadNodeId();          // Filter.TypeId
+            reader.ReadByte();            // Filter encoding
+            uint queueSize = reader.ReadUInt32();
+            reader.ReadBoolean();         // DiscardOldest
+
+            OpcUaMonitoredItem? item = null;
+            foreach (OpcUaMonitoredItem candidate in sub.Items)
+            {
+                if (candidate.Id == monitoredItemId) { item = candidate; break; }
+            }
+
+            if (item is null)
+            {
+                writer.WriteStatusCode(OpcUaStatusCodes.BadMonitoredItemIdInvalid);
+                writer.WriteUInt32(0);
+                writer.WriteDouble(0);
+                writer.WriteUInt32(0);
+                writer.WriteEmptyExtensionObject();
+                continue;
+            }
+
+            if (samplingInterval > 0) item.SamplingIntervalMs = samplingInterval;
+            if (queueSize > 0) item.QueueSize = queueSize;
+            item.LastValue = null;   // 强制重新上报
+
+            writer.WriteStatusCode(OpcUaStatusCodes.Good);
+            writer.WriteUInt32(item.Id);
+            writer.WriteDouble(item.SamplingIntervalMs);
+            writer.WriteUInt32(item.QueueSize == 0 ? 1 : item.QueueSize);
+            writer.WriteEmptyExtensionObject();
+        }
+
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandleDeleteMonitoredItems(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        uint subscriptionId = reader.ReadUInt32();
+        int count = reader.ReadInt32();
+        if (count < 0 || count > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        OpcUaSubscription? sub = FindSubscription(subscriptionId);
+        if (sub is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSubscriptionIdInvalid);
+
+        var output = new ArrayBufferWriter<byte>(64);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 784));   // DeleteMonitoredItemsResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        writer.WriteInt32(count);
+
+        for (int i = 0; i < count; i++)
+        {
+            uint monitoredItemId = reader.ReadUInt32();
+            int removed = sub.Items.RemoveAll(item => item.Id == monitoredItemId);
+            writer.WriteStatusCode(removed > 0 ? OpcUaStatusCodes.Good : OpcUaStatusCodes.BadMonitoredItemIdInvalid);
+        }
+
+        writer.WriteInt32(0);   // DiagnosticInfos
+        return output.WrittenSpan.ToArray();
+    }
+
+    private byte[] HandlePublish(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        int ackCount = reader.ReadInt32();
+        if (ackCount < 0 || ackCount > _server.Options.MaxOperationsPerRequest)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadTooManyOperations);
+        }
+
+        var acks = new List<(uint SubscriptionId, uint SequenceNumber)>(ackCount);
+        for (int i = 0; i < ackCount; i++)
+        {
+            uint subscriptionId = reader.ReadUInt32();
+            uint sequenceNumber = reader.ReadUInt32();
+            acks.Add((subscriptionId, sequenceNumber));
+        }
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        if (Session!.Subscriptions.Count == 0)
+        {
+            return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadNoSubscription);
+        }
+
+        // 挂起：由订阅引擎在数据变化或保活到期时写出响应。
+        Session.PendingPublishes.Add(new OpcUaPendingPublish
+        {
+            RequestId = _connection.LastRequestId,
+            RequestHandle = header.RequestHandle,
+            TokenId = _connection.LastTokenId,
+            Acks = acks,
+        });
+
+        // 返回 null 表示“本条不立即响应”（延迟写出）。
+        return NoResponseSentinel;
+    }
+
+    /// <summary>表示延迟响应的哨兵（Publish 属于此类）。</summary>
+    private static readonly byte[] NoResponseSentinel = [];
+
+    private byte[] HandleRepublish(ReadOnlySpan<byte> body)
+    {
+        var reader = new OpcUaBinaryReader(body);
+        RequestHeaderInfo header = ReadRequestHeader(ref reader);
+
+        uint subscriptionId = reader.ReadUInt32();
+        uint sequenceNumber = reader.ReadUInt32();
+
+        uint status = RequireSession(header);
+        if (status != OpcUaStatusCodes.Good) return FaultResponse(header.RequestHandle, status);
+
+        OpcUaSubscription? sub = FindSubscription(subscriptionId);
+        if (sub is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadSubscriptionIdInvalid);
+
+        OpcUaNotificationMessage? message = null;
+        foreach (OpcUaNotificationMessage candidate in sub.Recent)
+        {
+            if (candidate.SequenceNumber == sequenceNumber) { message = candidate; break; }
+        }
+        if (message is null) return FaultResponse(header.RequestHandle, OpcUaStatusCodes.BadMessageNotAvailable);
+
+        var output = new ArrayBufferWriter<byte>(256);
+        var writer = new OpcUaBinaryWriter(output);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 835));   // RepublishResponse
+        WriteResponseHeader(ref writer, header.RequestHandle, OpcUaStatusCodes.Good);
+        WriteNotificationMessage(ref writer, message, exactSequence: true);
+        return output.WrittenSpan.ToArray();
+    }
+
+    /// <summary>写一条 NotificationMessage（结构见 Part 4 §7.25）。</summary>
+    private static void WriteNotificationMessage(ref OpcUaBinaryWriter writer, OpcUaNotificationMessage message, bool exactSequence)
+    {
+        _ = exactSequence;
+        writer.WriteUInt32(message.SequenceNumber);
+        writer.WriteDateTime(message.PublishTime);
+        writer.WriteInt32(1);   // NotificationData：1 个 DataChangeNotification
+
+        var body = new ArrayBufferWriter<byte>(128);
+        var bodyWriter = new OpcUaBinaryWriter(body);
+        bodyWriter.WriteInt32(message.Changes.Count);
+        foreach ((uint clientHandle, OpcUaDataValue value) in message.Changes)
+        {
+            bodyWriter.WriteUInt32(clientHandle);
+            bodyWriter.WriteDataValue(value);
+        }
+        bodyWriter.WriteInt32(0);   // DiagnosticInfos
+
+        writer.WriteExtensionObjectWithBody(OpcUaNodeId.Numeric(0, 811), body.WrittenSpan);
     }
 }

@@ -24,8 +24,19 @@ public ref struct OpcUaBinaryReader
         _position = 0;
     }
 
-    /// <summary>当前读取位置。</summary>
-    public int Position => _position;
+    /// <summary>当前读取位置（可写，用于跳过 ExtensionObject 体）。</summary>
+    public int Position
+    {
+        get => _position;
+        set
+        {
+            if (value < 0 || value > _buffer.Length)
+            {
+                throw new OpcUaDecodeException($"位置 {value} 越界（缓冲 {_buffer.Length}）。");
+            }
+            _position = value;
+        }
+    }
 
     /// <summary>剩余字节数。</summary>
     public int Remaining => _buffer.Length - _position;
@@ -247,6 +258,10 @@ public ref struct OpcUaBinaryReader
         OpcUaBuiltInType.DateTime => OpcUaVariant.FromDateTime(ReadDateTime()),
         OpcUaBuiltInType.Guid => OpcUaVariant.FromGuid(ReadGuid()),
         OpcUaBuiltInType.ByteString => OpcUaVariant.FromByteString(ReadByteString()),
+        OpcUaBuiltInType.NodeId => OpcUaVariant.FromNodeId(ReadNodeId()),
+        OpcUaBuiltInType.QualifiedName => OpcUaVariant.FromQualifiedName(ReadQualifiedName()),
+        OpcUaBuiltInType.LocalizedText => OpcUaVariant.FromLocalizedText(ReadLocalizedText()),
+        OpcUaBuiltInType.StatusCode => OpcUaVariant.FromStatusCode(ReadUInt32()),
         _ => throw new OpcUaDecodeException($"不支持的 Variant 标量类型：{type}。"),
     };
 
@@ -342,6 +357,30 @@ public ref struct OpcUaBinaryReader
             {
                 var values = new byte[]?[length];
                 for (int i = 0; i < length; i++) values[i] = ReadByteString();
+                return OpcUaVariant.FromArray(type, values);
+            }
+            case OpcUaBuiltInType.NodeId:
+            {
+                var values = new OpcUaNodeId[length];
+                for (int i = 0; i < length; i++) values[i] = ReadNodeId();
+                return OpcUaVariant.FromArray(type, values);
+            }
+            case OpcUaBuiltInType.QualifiedName:
+            {
+                var values = new OpcUaQualifiedName[length];
+                for (int i = 0; i < length; i++) values[i] = ReadQualifiedName();
+                return OpcUaVariant.FromArray(type, values);
+            }
+            case OpcUaBuiltInType.LocalizedText:
+            {
+                var values = new OpcUaLocalizedText[length];
+                for (int i = 0; i < length; i++) values[i] = ReadLocalizedText();
+                return OpcUaVariant.FromArray(type, values);
+            }
+            case OpcUaBuiltInType.StatusCode:
+            {
+                var values = new uint[length];
+                for (int i = 0; i < length; i++) values[i] = ReadUInt32();
                 return OpcUaVariant.FromArray(type, values);
             }
             default:

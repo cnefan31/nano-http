@@ -371,13 +371,17 @@ public class ProtocolTests : IAsyncLifetime
         Assert.Equal(2, (int)nodeClass.Value!.Scalar!);   // Variable
 
         OpcUaDataValue displayName = reader.ReadDataValue();
-        Assert.Equal("Temperature", displayName.Value!.Scalar as string);
+        Assert.Equal(OpcUaBuiltInType.LocalizedText, displayName.Value!.Type);
+        Assert.Equal("Temperature", ((OpcUaLocalizedText)displayName.Value.Scalar!).Text);
 
         OpcUaDataValue dataType = reader.ReadDataValue();
         Assert.Equal(OpcUaStatusCodes.Good, dataType.StatusCode);
+        Assert.Equal(OpcUaBuiltInType.NodeId, dataType.Value!.Type);
+        Assert.Equal(OpcUaStandardNodes.DataTypeOf(OpcUaBuiltInType.Double), (OpcUaNodeId)dataType.Value.Scalar!);
 
+        // Temperature 是只读点 → AccessLevel = 1（CurrentRead），不是 3
         OpcUaDataValue accessLevel = reader.ReadDataValue();
-        Assert.Equal((byte)3, (byte)accessLevel.Value!.Scalar!);
+        Assert.Equal((byte)1, (byte)accessLevel.Value!.Scalar!);
     }
 
     [Fact]
@@ -577,7 +581,7 @@ public class ProtocolTests : IAsyncLifetime
         var writer = new OpcUaBinaryWriter(buffer);
         MiniUaClient.WriteRequestHeader(ref writer, OpcUaNodeId.Null, 40);
 
-        (uint typeId, byte[] response) = await client.SendRequestAsync(787, buffer.WrittenSpan.ToArray());   // CreateSubscription
+        (uint typeId, byte[] response) = await client.SendRequestAsync(1000, buffer.WrittenSpan.ToArray());   // 未映射的 TypeId
         Assert.Equal(397u, typeId);
 
         var reader = new OpcUaBinaryReader(response.AsSpan());

@@ -161,6 +161,39 @@ public static class OpcUaStatusCodes
 
     /// <summary>BadTimestampsToReturnInvalid。</summary>
     public const uint BadTimestampsToReturnInvalid = 0x802B0000;
+
+    /// <summary>BadSubscriptionIdInvalid。</summary>
+    public const uint BadSubscriptionIdInvalid = 0x80280000;
+
+    /// <summary>BadMonitoredItemIdInvalid。</summary>
+    public const uint BadMonitoredItemIdInvalid = 0x80420000;
+
+    /// <summary>BadNoSubscription。</summary>
+    public const uint BadNoSubscription = 0x80790000;
+
+    /// <summary>BadMessageNotAvailable。</summary>
+    public const uint BadMessageNotAvailable = 0x807B0000;
+
+    /// <summary>BadTooManySubscriptions。</summary>
+    public const uint BadTooManySubscriptions = 0x80770000;
+
+    /// <summary>BadSequenceNumberUnknown。</summary>
+    public const uint BadSequenceNumberUnknown = 0x807A0000;
+
+    /// <summary>BadRequestTooLarge。</summary>
+    public const uint BadRequestTooLarge = 0x80B80000;
+
+    /// <summary>BadMonitoringModeInvalid。</summary>
+    public const uint BadMonitoringModeInvalid = 0x80410000;
+
+    /// <summary>BadSessionNotActivated。</summary>
+    public const uint BadSessionNotActivated = 0x80270000;
+
+    /// <summary>BadContinuationPointInvalid。</summary>
+    public const uint BadContinuationPointInvalid = 0x804A0000;
+
+    /// <summary>BadNodeClassInvalid。</summary>
+    public const uint BadNodeClassInvalid = 0x805F0000;
 }
 
 /// <summary>本库会用到 OPC UA 标准节点 NodeId（命名空间 0）。</summary>
@@ -411,6 +444,22 @@ public sealed class OpcUaVariant
     /// <summary>GUID。</summary>
     public static OpcUaVariant FromGuid(Guid value) =>
         new(OpcUaBuiltInType.Guid, value, null, false);
+
+    /// <summary>NodeId。</summary>
+    public static OpcUaVariant FromNodeId(OpcUaNodeId value) =>
+        new(OpcUaBuiltInType.NodeId, value, null, false);
+
+    /// <summary>QualifiedName。</summary>
+    public static OpcUaVariant FromQualifiedName(OpcUaQualifiedName value) =>
+        new(OpcUaBuiltInType.QualifiedName, value, null, false);
+
+    /// <summary>LocalizedText。</summary>
+    public static OpcUaVariant FromLocalizedText(OpcUaLocalizedText value) =>
+        new(OpcUaBuiltInType.LocalizedText, value, null, false);
+
+    /// <summary>StatusCode。</summary>
+    public static OpcUaVariant FromStatusCode(uint value) =>
+        new(OpcUaBuiltInType.StatusCode, value, null, false);
 
     /// <summary>数组（<paramref name="values"/> 的元素类型须与 <paramref name="type"/> 匹配）。</summary>
     public static OpcUaVariant FromArray(OpcUaBuiltInType type, Array values) =>

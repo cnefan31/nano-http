@@ -1,5 +1,53 @@
 # 变更记录
 
+## 1.4.1（2026-12-19）
+
+`NanoHttp.OpcUa` **生产化加固**：补齐分块传输、会话强制、订阅、分页与并发保护。
+
+### 修复（阻断生产的缺陷）
+
+- **分块传输**：此前只处理单帧 `F`，客户端发 >64KB 请求（如写个大字符串）会直接断连。
+  现在接收端重组 `C`→`F` 帧（各块独立 SequenceNumber、共用 RequestId，首块 12 字节头保留），
+  发送端按对端 `ReceiveBufferSize` 自动分块。
+- **粘包丢字节**：`TryReadFrameAsync` 读完一帧后直接 `_bufferCount = 0`，会把同一 TCP 段里
+  后续帧的字节一起丢掉。现在把剩余字节搬回缓冲前部。
+- **会话免检**：Read/Write/Browse/TranslateBrowsePaths 此前完全不校验 `AuthenticationToken`，
+  未建会话也能读点位。现在必须已激活会话（`BadSessionIdInvalid` / `BadSessionNotActivated`）。
+- **属性 Variant 类型错**：`NodeId`/`BrowseName`/`DisplayName`/`DataType` 的 Value 此前一律用
+  String 伪装；现在按规范分别是 `NodeId` / `QualifiedName` / `LocalizedText` / `NodeId`。
+- **只读点 `AccessLevel` 报 3**：现在只读 `1`、可读写 `3`；`UserAccessLevel` 同步。
+- **`StopAsync` 不停连接**：现在会停止订阅引擎、中止所有活跃连接、清会话表。
+- **sync-over-async 死锁风险**：订阅引擎此前用 `GetAwaiter().GetResult()` 在同一流上写响应；
+  现在延迟响应走连接内的 Channel 泵 + 写锁串行。
+- **解码异常炸连接**：任何 `OpcUaDecodeException` 现在回 `ServiceFault(BadDecodingError)`，连接保持可用。
+
+### 新增
+
+- **订阅**：`CreateSubscription` / `ModifySubscription` / `DeleteSubscriptions` /
+  `SetPublishingMode` / `CreateMonitoredItems` / `ModifyMonitoredItems` /
+  `DeleteMonitoredItems` / `Publish`（延迟响应：变化即推、无变化按保活计数推空通知）/
+  `Republish`（每订阅保留最近 16 条）。`DataChangeNotification` 用 ExtensionObject 811 编码。
+- **Browse 分页**：`RequestedMaxReferencesPerNode` 截断 + 续传点（连接级 hex token）+ `BrowseNext`
+  （533/536），`ReleaseContinuationPoints` 支持。
+- **安全令牌校验**：`TokenId` 必须是当前或上一令牌（`ChannelState.PreviousTokenId`，通道续期可用旧令牌）。
+- **用户认证**：`UserNameIdentityToken`（324）解析，`AllowAnonymous=false` 时匿名被拒；
+  `EndpointDescription` 按是否配置用户名公布 1~2 条 UserTokenPolicy。
+- **会话超时回收**、**`MaxSubscriptionsPerSession` / `MaxMonitoredItemsPerSubscription` 限额**。
+- **测试**：`tests/NanoHttp.OpcUa.Tests` 70 → **132** 项
+  （新增 `ProductionTests` 20 项、`EncodingCoverageTests` 30 项、`ProtocolEdgeTests` 12 项）。
+  示例 `--selftest` 16 → **20** 项（Variant 新增 NodeId/QualifiedName/LocalizedText/StatusCode）。
+- **文档**：`docs/OpcUa.md` 增「生产化保证」表与属性值类型表。
+
+### 覆盖率
+
+`dotnet test tests/NanoHttp.OpcUa.Tests --collect:"XPlat Code Coverage"`：
+**行 90.9% / 分支 76.2%**（加固前 79.5% / 58.9%）。删除了整类死代码 `UaTcpFraming`（0% 覆盖）。
+
+### 外部验证
+
+asyncua 2.2.0：订阅收到 `datachange_notification`、150KB 大 payload 读写（分块）、
+`DataType` 为 NodeId、`AccessLevel` 只读点=1，全部通过。
+
 ## 1.4.0（2026-12-19）
 
 新增 **`NanoHttp.OpcUa`**：基于 NanoHttp 传输层的 OPC UA 服务端库，零反射、NativeAOT。

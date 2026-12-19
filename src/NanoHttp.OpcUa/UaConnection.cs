@@ -1,17 +1,20 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Net.Sockets;
 using NanoHttp.OpcUa.Encoding;
 using NanoHttp.OpcUa.Services;
 using NanoHttp.OpcUa.Transport;
 
 namespace NanoHttp.OpcUa;
 
-/// <summary>一条 UA-TCP 连接：读取帧、分发服务、写回响应。</summary>
+/// <summary>一条 UA-TCP 连接：读取帧、重组成消息、分发服务、写回响应。</summary>
 internal sealed class UaConnection
 {
     private readonly OpcUaServer _server;
     private readonly Stream _stream;
     private readonly CancellationToken _ct;
+
+    /// <summary>接收缓冲：未消费的字节（可含下一帧的开头）始终保留在 <c>_buffer[0.._bufferCount)</c>。</summary>
     private readonly byte[] _buffer = new byte[8192];
     private int _bufferCount;
 
@@ -23,11 +26,87 @@ internal sealed class UaConnection
     /// <summary>服务端发出的 SequenceNumber（通道级自增，含 OPN 与 MSG）。</summary>
     private uint _outgoingSequence;
 
+    /// <summary>客户端在 HEL 里通告的接收能力（分块上限）。</summary>
+    private int _peerMaxChunkSize = 65536;
+    private int _peerMaxMessageSize;
+
+    /// <summary>正在重组的消息（多块 C 帧）。</summary>
+    private readonly ArrayBufferWriter<byte> _reassembly = new();
+
+    /// <summary>一条被拆成多块的消息状态。</summary>
+    private bool _reassembling;
+    private uint _reassemblyRequestId;
+    private uint _reassemblyChannelId;
+    private uint _reassemblyChunkCount;
+
+    /// <summary>本连接唯一标识（用于日志/诊断）。</summary>
+    private readonly long _connectionId;
+    private static long s_nextConnectionId;
+
     public UaConnection(OpcUaServer server, Stream stream, CancellationToken ct)
     {
         _server = server;
         _stream = stream;
         _ct = ct;
+        _connectionId = Interlocked.Increment(ref s_nextConnectionId);
+    }
+
+    /// <summary>本连接的诊断 ID。</summary>
+    internal long ConnectionId => _connectionId;
+
+    /// <summary>
+    /// 写锁：读循环（同步响应）与订阅引擎（延迟 Publish 响应）都会写同一流，
+    /// 必须串行，否则两条 MSG 帧会交错损坏。
+    /// </summary>
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+    /// <summary>本连接的 Browse 续传点表（CP 十六进制 → 状态）。</summary>
+    internal Dictionary<string, OpcUaContinuationPoint> ContinuationPoints { get; } = new();
+
+    // ============ 延迟响应的异步写出通道 ============
+
+    private readonly System.Threading.Channels.Channel<(uint TokenId, uint RequestId, byte[] Body)> _deferred =
+        System.Threading.Channels.Channel.CreateUnbounded<(uint, uint, byte[])>(
+            new System.Threading.Channels.UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+
+    private Task? _deferredPump;
+
+    /// <summary>把一条要延迟写出的响应排入本连接的写出队列（订阅引擎用，不阻塞调用方）。</summary>
+    internal void EnqueueResponse(uint tokenId, uint requestId, byte[] body)
+    {
+        if (!_deferred.Writer.TryWrite((tokenId, requestId, body))) return;
+        EnsureDeferredPump();
+    }
+
+    private void EnsureDeferredPump()
+    {
+        if (_deferredPump is not null && !_deferredPump.IsCompleted) return;
+        _deferredPump = Task.Run(async () =>
+        {
+            try
+            {
+                while (await _deferred.Reader.WaitToReadAsync(_ct).ConfigureAwait(false))
+                {
+                    while (_deferred.Reader.TryRead(out (uint TokenId, uint RequestId, byte[] Body) item))
+                    {
+                        try
+                        {
+                            await WriteResponseMessageAsync(item.TokenId, item.RequestId, item.Body).ConfigureAwait(false);
+                        }
+                        catch (IOException) { return; }
+                        catch (SocketException) { return; }
+                        catch (ObjectDisposedException) { return; }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+    }
+
+    /// <summary>强制中止连接（停机用）。</summary>
+    internal void Abort()
+    {
+        try { _stream.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
     }
 
     public async Task RunAsync()
@@ -46,7 +125,7 @@ internal sealed class UaConnection
                     break;
 
                 case UaMessageType.OpenSecureChannel:
-                    await HandleOpenSecureChannelAsync(frame, header.ChannelId).ConfigureAwait(false);
+                    await HandleOpenSecureChannelAsync(frame).ConfigureAwait(false);
                     break;
 
                 case UaMessageType.Message:
@@ -71,19 +150,27 @@ internal sealed class UaConnection
     public void Cleanup()
     {
         if (_channel is not null) _server.RemoveChannel(_channel.ChannelId);
-        if (Session is not null) _server.RemoveSession(Session.AuthenticationToken);
+        if (Session is not null)
+        {
+            _server.RemoveSession(Session.AuthenticationToken);
+            Session = null;
+        }
+        _reassembling = false;
+        _reassembly.Clear();
     }
 
-    // ============ 帧读取 ============
+    // ============ 帧读取（粘包安全） ============
 
     private UaMessageHeader _header;
     private byte[]? _frame;
 
     private async ValueTask<bool> TryReadFrameAsync()
     {
+        // 先凑够 8 字节头
         while (_bufferCount < 8)
         {
-            int read = await _stream.ReadAsync(_buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
+            int read = await _stream.ReadAsync(
+                _buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
             if (read == 0) return false;
             _bufferCount += read;
         }
@@ -94,7 +181,7 @@ internal sealed class UaConnection
             return false;
         }
 
-        if (size > _server.Options.MaxMessageSize)
+        if (size < 8 || size > _server.Options.MaxMessageSize)
         {
             await WriteErrorAsync(OpcUaStatusCodes.BadTcpMessageTooLarge, "消息过大").ConfigureAwait(false);
             return false;
@@ -102,38 +189,44 @@ internal sealed class UaConnection
 
         int headerLength = type is UaMessageType.Hello or UaMessageType.Acknowledge or UaMessageType.Error ? 8 : 12;
 
-        byte[] frameData;
-        if (size <= _buffer.Length)
+        // 读满整帧：若缓冲放不下则先扩容（保留已有字节）。
+        if (size > _buffer.Length)
         {
+            byte[] bigger = new byte[size];
+            Array.Copy(_buffer, bigger, _bufferCount);
             while (_bufferCount < size)
             {
-                int read = await _stream.ReadAsync(_buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
+                int read = await _stream.ReadAsync(bigger.AsMemory(_bufferCount, size - _bufferCount), _ct).ConfigureAwait(false);
                 if (read == 0) return false;
                 _bufferCount += read;
             }
-            uint channelIdSmall = headerLength == 12 ? BinaryPrimitives.ReadUInt32LittleEndian(_buffer.AsSpan(8, 4)) : 0;
-            _header = new UaMessageHeader { Type = type, Chunk = chunk, Size = size, ChannelId = channelIdSmall };
-            frameData = _buffer[headerLength..size];
-            _bufferCount = 0;
-        }
-        else
-        {
-            // 超过一般缓冲区：改用一次性大数组读完
-            byte[] big = new byte[size];
-            Array.Copy(_buffer, big, _bufferCount);
-            while (_bufferCount < size)
-            {
-                int read = await _stream.ReadAsync(big.AsMemory(_bufferCount, size - _bufferCount), _ct).ConfigureAwait(false);
-                if (read == 0) return false;
-                _bufferCount += read;
-            }
-            uint channelIdBig = headerLength == 12 ? BinaryPrimitives.ReadUInt32LittleEndian(big.AsSpan(8, 4)) : 0;
+            uint channelIdBig = headerLength == 12 ? BinaryPrimitives.ReadUInt32LittleEndian(bigger.AsSpan(8, 4)) : 0;
             _header = new UaMessageHeader { Type = type, Chunk = chunk, Size = size, ChannelId = channelIdBig };
-            frameData = big[headerLength..];
+            _frame = bigger[headerLength..size];
+            // 若同一个 TCP 段里还有后续字节，把它们搬到 _buffer 开头（不支持跨 buffer 的残留）：
             _bufferCount = 0;
+            return true;
         }
 
-        _frame = frameData;
+        while (_bufferCount < size)
+        {
+            int read = await _stream.ReadAsync(
+                _buffer.AsMemory(_bufferCount, _buffer.Length - _bufferCount), _ct).ConfigureAwait(false);
+            if (read == 0) return false;
+            _bufferCount += read;
+        }
+
+        uint channelId = headerLength == 12 ? BinaryPrimitives.ReadUInt32LittleEndian(_buffer.AsSpan(8, 4)) : 0;
+        _header = new UaMessageHeader { Type = type, Chunk = chunk, Size = size, ChannelId = channelId };
+        _frame = _buffer[headerLength..size];
+
+        // 关键：把剩余字节（下一帧的开头）搬到缓冲区前部，而不是丢弃。
+        int leftover = _bufferCount - size;
+        if (leftover > 0)
+        {
+            Array.Copy(_buffer, size, _buffer, 0, leftover);
+        }
+        _bufferCount = leftover;
         return true;
     }
 
@@ -143,10 +236,10 @@ internal sealed class UaConnection
     {
         var reader = new OpcUaBinaryReader(_frame.AsSpan());
         uint protocolVersion = reader.ReadUInt32();
-        reader.ReadUInt32();   // ReceiveBufferSize
+        uint receiveBufferSize = reader.ReadUInt32();
         reader.ReadUInt32();   // SendBufferSize
-        reader.ReadUInt32();   // MaxMessageSize
-        reader.ReadUInt32();   // MaxChunkCount
+        uint maxMessageSize = reader.ReadUInt32();
+        uint maxChunkCount = reader.ReadUInt32();
         reader.ReadString();   // EndpointUrl
 
         if (protocolVersion != 0)
@@ -155,26 +248,34 @@ internal sealed class UaConnection
             return;
         }
 
+        // 记住对端能力（用于分块发送）。
+        if (receiveBufferSize > 0)
+        {
+            _peerMaxChunkSize = (int)Math.Min(receiveBufferSize, 65536);
+        }
+        _peerMaxMessageSize = maxMessageSize > 0 ? (int)Math.Min(maxMessageSize, int.MaxValue) : 0;
+        _ = maxChunkCount;
+
         var body = new ArrayBufferWriter<byte>(32);
         var writer = new OpcUaBinaryWriter(body);
-        writer.WriteUInt32(0);                                    // ProtocolVersion
-        writer.WriteUInt32(65536);                                // ReceiveBufferSize
-        writer.WriteUInt32(65536);                                // SendBufferSize
-        writer.WriteUInt32((uint)_server.Options.MaxMessageSize);  // MaxMessageSize
-        writer.WriteUInt32(0);                                    // MaxChunkCount（0=无限制）
+        writer.WriteUInt32(0);                                     // ProtocolVersion
+        writer.WriteUInt32(65536);                                 // ReceiveBufferSize
+        writer.WriteUInt32(65536);                                 // SendBufferSize
+        writer.WriteUInt32((uint)_server.Options.MaxMessageSize);   // MaxMessageSize
+        writer.WriteUInt32(0);                                     // MaxChunkCount（0=无限制）
 
         await WriteFrameAsync(UaMessageType.Acknowledge, body.WrittenSpan.ToArray(), channelId: 0).ConfigureAwait(false);
     }
 
     // ============ OPN ============
 
-    private async ValueTask HandleOpenSecureChannelAsync(byte[] frame, uint channelIdFromHeader)
+    private async ValueTask HandleOpenSecureChannelAsync(byte[] frame)
     {
         var reader = new OpcUaBinaryReader(frame.AsSpan());
         string? policyUri = reader.ReadString();
         reader.ReadByteString();   // SenderCertificate
         reader.ReadByteString();   // ReceiverCertificateThumbprint
-        uint sequenceNumber = reader.ReadUInt32();
+        reader.ReadUInt32();       // SequenceNumber
         uint requestId = reader.ReadUInt32();
 
         if (policyUri != _server.Options.SecurityPolicyUri)
@@ -183,13 +284,13 @@ internal sealed class UaConnection
             return;
         }
 
-        OpcUaNodeId typeId = reader.ReadNodeId();
+        reader.ReadNodeId();       // TypeId
         SkipRequestHeader(ref reader, out _, out uint requestHandle);
-        uint clientProtocolVersion = reader.ReadUInt32();
+        reader.ReadUInt32();       // ClientProtocolVersion
         uint requestType = reader.ReadUInt32();     // 0=Issue, 1=Renew
         uint securityMode = reader.ReadUInt32();    // 1=None
         byte[]? clientNonce = reader.ReadByteString();
-        uint requestedLifetime = reader.ReadUInt32();
+        reader.ReadUInt32();       // RequestedLifetime
 
         if (securityMode != 1)
         {
@@ -209,23 +310,22 @@ internal sealed class UaConnection
         }
         _channel = channel;
 
-        // 响应体：AsymmetricAlgorithmHeader + SequenceHeader + OpenSecureChannelResponse
         var body = new ArrayBufferWriter<byte>(128);
         var writer = new OpcUaBinaryWriter(body);
         writer.WriteString(_server.Options.SecurityPolicyUri);
         writer.WriteNullableByteString(null);   // SenderCertificate
         writer.WriteNullableByteString(null);   // ReceiverCertificateThumbprint
-        writer.WriteUInt32(++_outgoingSequence);   // SequenceNumber（通道级自增，含 OPN）
-        writer.WriteUInt32(requestId);             // RequestId（回显）
+        writer.WriteUInt32(++_outgoingSequence);   // SequenceNumber
+        writer.WriteUInt32(requestId);             // RequestId 回显
 
-        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 449));   // OpenSecureChannelResponse_Encoding_DefaultBinary
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 449));   // OpenSecureChannelResponse
         WriteResponseHeader(ref writer, requestHandle, OpcUaStatusCodes.Good);
         writer.WriteUInt32(0);                  // ServerProtocolVersion
-        writer.WriteUInt32(channel.ChannelId);  // SecurityToken.ChannelId
-        writer.WriteUInt32(channel.TokenId);    // SecurityToken.TokenId
+        writer.WriteUInt32(channel.ChannelId);
+        writer.WriteUInt32(channel.TokenId);
         writer.WriteDateTime(channel.CreatedAt);
         writer.WriteUInt32(channel.RevisedLifetimeMs);
-        writer.WriteByteString(clientNonce ?? []);   // ServerNonce（None 策略：长度可用）
+        writer.WriteByteString(clientNonce ?? []);   // ServerNonce（None 策略）
 
         await WriteFrameAsync(UaMessageType.OpenSecureChannel, body.WrittenSpan.ToArray(), channel.ChannelId).ConfigureAwait(false);
     }
@@ -240,28 +340,181 @@ internal sealed class UaConnection
             return;
         }
 
-        var reader = new OpcUaBinaryReader(frame.AsSpan());
+        // 分块重组：C（中间帧）累积，F（单帧/末帧）合并后处理；A（中止帧）丢弃。
+        byte[] message;
+        if (header.Chunk == UaChunkType.Abort)
+        {
+            _reassembling = false;
+            _reassembly.Clear();
+            return;
+        }
+
+        if (header.Chunk == UaChunkType.Intermediate)
+        {
+            // frame = SymmetricAlgorithmHeader{TokenId} + SequenceHeader{seq, reqId} + body part
+            if (frame.Length < 12) return;
+            uint chunkRequestId = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(8, 4));
+            if (_reassembling && chunkRequestId != _reassemblyRequestId)
+            {
+                // 交错请求不合法：丢弃旧的
+                _reassembling = false;
+                _reassembly.Clear();
+            }
+            if (!_reassembling)
+            {
+                _reassembling = true;
+                _reassemblyRequestId = chunkRequestId;
+                _reassemblyChannelId = header.ChannelId;
+                _reassemblyChunkCount = 0;
+                _reassembly.Clear();
+                // 首块连 12 字节头一起留，重组体与单帧形状一致。
+                _reassembly.Write(frame.AsSpan(0, 12));
+            }
+            _reassemblyChunkCount++;
+            if (_reassemblyChunkCount > 4096)
+            {
+                _reassembling = false;
+                _reassembly.Clear();
+                await WriteErrorAsync(OpcUaStatusCodes.BadTcpMessageTooLarge, "分块过多").ConfigureAwait(false);
+                return;
+            }
+            _reassembly.Write(frame.AsSpan(12));
+            if (_reassembly.WrittenCount > _server.Options.MaxMessageSize)
+            {
+                _reassembling = false;
+                _reassembly.Clear();
+                await WriteErrorAsync(OpcUaStatusCodes.BadTcpMessageTooLarge, "消息过大").ConfigureAwait(false);
+                return;
+            }
+            return;
+        }
+
+        if (_reassembling)
+        {
+            // 末帧：拼接最后一块（丢掉它自己的 12 字节头）
+            if (frame.Length < 12)
+            {
+                _reassembling = false;
+                _reassembly.Clear();
+                return;
+            }
+            uint chunkRequestId = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(8, 4));
+            if (chunkRequestId != _reassemblyRequestId)
+            {
+                _reassembling = false;
+                _reassembly.Clear();
+                return;
+            }
+            _reassembly.Write(frame.AsSpan(12));
+            message = _reassembly.WrittenSpan.ToArray();
+            _reassembling = false;
+            _reassembly.Clear();
+        }
+        else
+        {
+            message = frame;
+        }
+
+        var reader = new OpcUaBinaryReader(message.AsSpan());
         uint tokenId = reader.ReadUInt32();
-        uint sequenceNumber = reader.ReadUInt32();
+        reader.ReadUInt32();            // SequenceNumber
         uint requestId = reader.ReadUInt32();
 
+        if (tokenId != _channel.TokenId && tokenId != _channel.PreviousTokenId)
+        {
+            await WriteErrorAsync(OpcUaStatusCodes.BadSecureChannelIdInvalid, "安全令牌无效").ConfigureAwait(false);
+            return;
+        }
+
         OpcUaNodeId typeId = reader.ReadNodeId();
-        ReadOnlySpan<byte> body = frame.AsSpan(reader.Position);
+        ReadOnlySpan<byte> body = message.AsSpan(reader.Position);
+
+        _currentTokenId = tokenId;
+        _currentRequestId = requestId;
 
         var dispatcher = new ServiceDispatcher(this, _server);
         byte[] responseBody = dispatcher.Dispatch(typeId, body);
 
-        // MSG 响应：SymmetricAlgorithmHeader{TokenId} + SequenceHeader{Seq, RequestId} + 响应体
-        var outBody = new ArrayBufferWriter<byte>(responseBody.Length + 16);
-        var writer = new OpcUaBinaryWriter(outBody);
-        writer.WriteUInt32(tokenId);
-        writer.WriteUInt32(++_outgoingSequence);   // SequenceNumber（通道级自增）
-        writer.WriteUInt32(requestId);            // RequestId 回显
-        Span<byte> target = outBody.GetSpan(responseBody.Length);
-        responseBody.CopyTo(target);
-        outBody.Advance(responseBody.Length);
+        // 空数组 = 延迟响应（Publish 由订阅引擎稍后写出），此处不写。
+        if (responseBody.Length == 0) return;
 
-        await WriteFrameAsync(UaMessageType.Message, outBody.WrittenSpan.ToArray(), _channel.ChannelId).ConfigureAwait(false);
+        await WriteResponseMessageAsync(tokenId, requestId, responseBody).ConfigureAwait(false);
+    }
+
+    private uint _currentTokenId;
+    private uint _currentRequestId;
+
+    /// <summary>本连接最近一次请求的 RequestId（供服务的延迟响应如 Publish 使用）。</summary>
+    internal uint LastRequestId => _currentRequestId;
+
+    /// <summary>本连接最近一次请求的 TokenId（延迟响应时写 SymmetricAlgorithmHeader）。</summary>
+    internal uint LastTokenId => _currentTokenId;
+
+    /// <summary>写一条 MSG 响应（自动按对端接收缓冲分块）。</summary>
+    internal async ValueTask WriteResponseMessageAsync(uint tokenId, uint requestId, byte[] responseBody)
+    {
+        uint channelId = _channel?.ChannelId ?? 0;
+        await WriteMessageChunksAsync(tokenId, requestId, responseBody, channelId).ConfigureAwait(false);
+    }
+
+    private async ValueTask WriteMessageChunksAsync(uint tokenId, uint requestId, byte[] body, uint channelId)
+    {
+        // 每块可用载荷 = 对端接收缓冲 - 12(头) - 4(tokenId) - 8(sequence header)
+        int chunkSize = Math.Max(_peerMaxChunkSize, 1024);
+        int perChunk = chunkSize - 12 - 4 - 8;
+        if (perChunk < 256) perChunk = 256;
+
+        await _writeLock.WaitAsync(_ct).ConfigureAwait(false);
+        try
+        {
+            await WriteMessageChunksCoreAsync(tokenId, requestId, body, channelId, perChunk).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async ValueTask WriteMessageChunksCoreAsync(uint tokenId, uint requestId, byte[] body, uint channelId, int perChunk)
+    {
+        int offset = 0;
+        do
+        {
+            int take = Math.Min(perChunk, body.Length - offset);
+            bool last = offset + take >= body.Length;
+
+            var buffer = new ArrayBufferWriter<byte>(take + 24);
+            var writer = new OpcUaBinaryWriter(buffer);
+            // UA-TCP 头
+            byte[] headerBytes = new byte[12];
+            headerBytes[0] = (byte)'M';
+            headerBytes[1] = (byte)'S';
+            headerBytes[2] = (byte)'G';
+            headerBytes[3] = last ? (byte)'F' : (byte)'C';
+            BinaryPrimitives.WriteInt32LittleEndian(headerBytes.AsSpan(4), take + 24);
+            BinaryPrimitives.WriteUInt32LittleEndian(headerBytes.AsSpan(8), channelId);
+
+            Span<byte> span = buffer.GetSpan(headerBytes.Length);
+            headerBytes.CopyTo(span);
+            buffer.Advance(headerBytes.Length);
+
+            writer = new OpcUaBinaryWriter(buffer);
+            writer.WriteUInt32(tokenId);
+            writer.WriteUInt32(++_outgoingSequence);
+            writer.WriteUInt32(requestId);
+            if (take > 0)
+            {
+                Span<byte> payload = buffer.GetSpan(take);
+                body.AsSpan(offset, take).CopyTo(payload);
+                buffer.Advance(take);
+            }
+
+            await _stream.WriteAsync(buffer.WrittenSpan.ToArray(), _ct).ConfigureAwait(false);
+            offset += take;
+        }
+        while (offset < body.Length);
+
+        await _stream.FlushAsync(_ct).ConfigureAwait(false);
     }
 
     // ============ 写出辅助 ============
@@ -294,8 +547,16 @@ internal sealed class UaConnection
         body.CopyTo(payload);
         buffer.Advance(body.Length);
 
-        await _stream.WriteAsync(buffer.WrittenSpan.ToArray(), _ct).ConfigureAwait(false);
-        await _stream.FlushAsync(_ct).ConfigureAwait(false);
+        await _writeLock.WaitAsync(_ct).ConfigureAwait(false);
+        try
+        {
+            await _stream.WriteAsync(buffer.WrittenSpan.ToArray(), _ct).ConfigureAwait(false);
+            await _stream.FlushAsync(_ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     private async ValueTask WriteErrorAsync(uint statusCode, string reason)

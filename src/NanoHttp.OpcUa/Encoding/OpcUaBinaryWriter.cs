@@ -191,6 +191,24 @@ public struct OpcUaBinaryWriter
         if ((mask & 0x02) != 0) WriteString(text.Text);
     }
 
+    /// <summary>写一个带二进制体的 ExtensionObject（NodeId + encoding=1 + 长度 + 体）。</summary>
+    public void WriteExtensionObjectWithBody(OpcUaNodeId typeId, ReadOnlySpan<byte> body)
+    {
+        WriteNodeId(typeId);
+        WriteByte(1);                       // Encoding = HasBinaryBody
+        WriteInt32(body.Length);
+        Span<byte> span = GetSpan(body.Length);
+        body.CopyTo(span);
+        Advance(body.Length);
+    }
+
+    /// <summary>写一个空 ExtensionObject（NodeId=null + encoding=0）。</summary>
+    public void WriteEmptyExtensionObject()
+    {
+        WriteNodeId(OpcUaNodeId.Null);
+        WriteByte(0);
+    }
+
     /// <summary>写空的 DiagnosticInfo（EncodingMask=0）。</summary>
     public void WriteEmptyDiagnosticInfo() => WriteByte(0);
 
@@ -309,8 +327,60 @@ public struct OpcUaBinaryWriter
                 }
                 return;
 
+            case OpcUaBuiltInType.NodeId:
+                if (variant.IsArray)
+                {
+                    var values = (OpcUaNodeId[])variant.Array!;
+                    WriteInt32(values.Length);
+                    foreach (OpcUaNodeId value in values) WriteNodeId(value);
+                }
+                else
+                {
+                    WriteNodeId(variant.Scalar is OpcUaNodeId id ? id : OpcUaNodeId.Null);
+                }
+                return;
+
+            case OpcUaBuiltInType.QualifiedName:
+                if (variant.IsArray)
+                {
+                    var names = (OpcUaQualifiedName[])variant.Array!;
+                    WriteInt32(names.Length);
+                    foreach (OpcUaQualifiedName name in names) WriteQualifiedName(name);
+                }
+                else
+                {
+                    WriteQualifiedName(variant.Scalar is OpcUaQualifiedName qn ? qn : default);
+                }
+                return;
+
+            case OpcUaBuiltInType.LocalizedText:
+                if (variant.IsArray)
+                {
+                    var texts = (OpcUaLocalizedText[])variant.Array!;
+                    WriteInt32(texts.Length);
+                    foreach (OpcUaLocalizedText text in texts) WriteLocalizedText(text);
+                }
+                else
+                {
+                    WriteLocalizedText(variant.Scalar is OpcUaLocalizedText lt ? lt : new OpcUaLocalizedText(string.Empty));
+                }
+                return;
+
+            case OpcUaBuiltInType.StatusCode:
+                if (variant.IsArray)
+                {
+                    var codes = (uint[])variant.Array!;
+                    WriteInt32(codes.Length);
+                    foreach (uint code in codes) WriteStatusCode(code);
+                }
+                else
+                {
+                    WriteStatusCode(variant.Scalar is uint sc ? sc : 0u);
+                }
+                return;
+
             default:
-                // 其余类型（XmlElement / NodeId / StatusCode / ...）本库值类型不覆盖，写 Null。
+                // 其余类型（XmlElement / ExpandedNodeId / ExtensionObject ...）本库不覆盖，写 Null。
                 return;
         }
     }

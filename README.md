@@ -22,7 +22,8 @@ dotnet add package NanoHttp.Mcp
 dotnet add package NanoHttp.OpcUa
 ```
 
-四个包均已发布到 nuget.org，当前版本 `1.4.0`（变更见 [CHANGELOG.md](CHANGELOG.md)）。
+`NanoHttp`、`NanoHttp.Server`、`NanoHttp.Mcp` 已发布到 nuget.org（当前已发布 1.3.0）；
+`NanoHttp.OpcUa` 与上述三个包的 1.4.1 已就绪，待打 tag 发布（变更见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 结构
 

@@ -61,6 +61,15 @@ public sealed class OpcUaServerOptions
     /// <summary>单个 Read/Write/Browse 请求里允许的最大操作数。</summary>
     public int MaxOperationsPerRequest { get; set; } = 1000;
 
+    /// <summary>单个会话允许的订阅数上限。</summary>
+    public int MaxSubscriptionsPerSession { get; set; } = 64;
+
+    /// <summary>单个订阅允许的受监视项上限。</summary>
+    public int MaxMonitoredItemsPerSubscription { get; set; } = 1000;
+
+    /// <summary>单块最大载荷（ACK 里通告的对端接收缓冲上限）。</summary>
+    public int MaxChunkSize { get; set; } = 65536;
+
     /// <summary>是否记录调试日志。</summary>
     public Microsoft.Extensions.Logging.ILogger? Logger { get; set; }
 

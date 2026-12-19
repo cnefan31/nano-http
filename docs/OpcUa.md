@@ -93,18 +93,53 @@ async with Client(url="opc.tcp://127.0.0.1:4840") as client:
 | `CloseSession` | 473 / 476 | ✅ |
 | `Read` | 631 / 634 | ✅ 批量 `NodesToRead`，属性 1/2/3/4/5/13/14/15/16/17/18/19/20 |
 | `Write` | 673 / 676 | ✅ 仅 `AttributeId=Value`，其余回 `BadWriteNotSupported` |
-| `Browse` | 527 / 530 | ✅ 前向/反向/双向，HierarchicalReferences 过滤 |
+| `Browse` | 527 / 530 | ✅ 前向/反向/双向，HierarchicalReferences 过滤，按 `RequestedMaxReferencesPerNode` 分页 |
+| `BrowseNext` | 533 / 536 | ✅ 续传点（连接级，16 字节 hex token） |
 | `TranslateBrowsePathsToNodeIds` | 554 / 557 | ✅ 按 BrowseName 路径解析 |
+| `CreateSubscription` / `ModifySubscription` / `DeleteSubscriptions` | 787 / 793 / 847 | ✅ 发布间隔、生命周期、保活计数 |
+| `SetPublishingMode` | 799 / 802 | ✅ |
+| `CreateMonitoredItems` / `ModifyMonitoredItems` / `DeleteMonitoredItems` | 751 / 763 / 781 | ✅ 仅 `AttributeId = Value`，`MonitoringMode` 支持 Reporting |
+| `Publish` | 826 / 829 | ✅ 延迟响应：变化即推，无变化按保活计数推空通知 |
+| `Republish` | 832 / 835 | ✅ 每订阅保留最近 16 条通知 |
 | 其余服务 | — | 回 `ServiceFault` + `BadServiceUnsupported` |
 
 **有意不做**（边界清楚）：
 
-- **不做订阅**（`CreateSubscription` / `CreateMonitoredItems` / `Publish`）——外部客户端需用轮询 Read。
-  asyncua 的 `Client.get_namespace_array()`、`read_value()`、`write_value()`、`get_children()` 都不依赖订阅。
-- **不做安全策略**（只 `SecurityPolicy#None` / `MessageSecurityMode.None`）——明文，仅适用于内网/回环。
-  需要加密时在前面加 TLS 隧道或反向代理，或在同端口用 NanoHttp 的 TLS 端点另走 HTTPS 控制通道。
+- **不做未加密连接以外的安全策略**（只 `SecurityPolicy#None` / `MessageSecurityMode.None`）——明文，仅适用于内网/回环。
+  需要加密时在前面加 TLS 隧道或反向代理，或同端口用 NanoHttp 的 TLS 端点另走 HTTPS 控制通道。
 - **不做历史数据**（`HistoryRead`）、**不做事件**（`EventNotifier`）、**不做方法调用**（`Call`）。
-- **不做中文 BrowseName 的编码保真问题**——支持 UTF-8 字符串；但 `TranslateBrowsePaths` 按名字精确匹配。
+- **不做队列排队与死区过滤**（`QueueSize` / `DataChangeFilter` / `DeadbandType` 只接受不生效：
+  每次发布只给每项最新值）。
+- **不做 `TransferSubscriptions`、`RegisterNodes`、`AddNodes`/`DeleteNodes`**（静态地址空间）。
+
+## 生产化保证
+
+| 保证 | 实现 |
+|---|---|
+| **会话强制** | Read / Write / Browse / BrowseNext / TranslateBrowsePaths / 所有订阅服务必须带已激活会话的 `AuthenticationToken`；否则回 `BadSessionIdInvalid` / `BadSessionNotActivated` |
+| **分块传输** | 接收端重组 `C`→`F` 帧（每块独立 SequenceNumber，共用 RequestId）；发送端按对端 `ReceiveBufferSize` 自动分块；超过 `MaxMessageSize` 回 ERR + `BadTcpMessageTooLarge` |
+| **粘包安全** | 接收缓冲里后续帧的字节搬到前部保留，不会被丢弃 |
+| **令牌校验** | `SymmetricAlgorithmHeader.TokenId` 必须匹配当前或上一令牌（通道续期仍可用旧令牌） |
+| **并发写保护** | 连接读循环与订阅引擎的延迟 Publish 响应共用一条流 —— 写锁串行 + 延迟响应走 Channel 泵，不在采样线程 sync-over-async |
+| **解码容错** | 任何 `OpcUaDecodeException` → `ServiceFault(BadDecodingError)`，连接保持可用 |
+| **会话/订阅超时** | 会话超过 `SessionTimeoutMilliseconds` 无活动即回收（连订阅一并清理）；订阅受 `MaxSubscriptionsPerSession` 限制 |
+| **限额** | `MaxOperationsPerRequest`（单请求操作数）、`MaxMessageSize`、`MaxConcurrentConnections`、`MaxMonitoredItemsPerSubscription` |
+| **停机** | `StopAsync()` 关闭监听 + 停止订阅引擎 + 中止所有活跃连接 + 清理会话表 |
+
+## 属性值类型（与 Part 3 §8.2 对齐）
+
+| AttributeId | Variant 类型 |
+|---|---|
+| 1 NodeId | `NodeId` |
+| 2 NodeClass | `Int32` |
+| 3 BrowseName | `QualifiedName` |
+| 4 DisplayName · 5 Description | `LocalizedText` |
+| 14 DataType | `NodeId`（标准 ns=0 类型节点） |
+| 15 ValueRank | `Int32`（标量 −1） |
+| 16 ArrayDimensions | `Int32[]`（空） |
+| 17 AccessLevel · 18 UserAccessLevel | `Byte`（只读 `1`，可读写 `3`） |
+| 19 MinimumSamplingInterval | `Double` |
+| 20 Historizing | `Boolean` |
 
 ## 地址空间
 
@@ -163,17 +198,22 @@ RootFolder(84)
 ```bash
 dotnet run --project samples/NanoHttp.OpcUa.Sample            # 监听 opc.tcp://127.0.0.1:4840
 dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4841
-dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest   # 16 项编码往返自测
-dotnet test tests/NanoHttp.OpcUa.Tests
+dotnet run --project samples/NanoHttp.OpcUa.Sample -- --selftest   # 20 项编码往返自测
+dotnet test tests/NanoHttp.OpcUa.Tests                            # 132 项（编码/地址空间/协议/生产化）
+
+覆盖率：`dotnet test tests/NanoHttp.OpcUa.Tests --collect:"XPlat Code Coverage"` → 行 **90.9%** / 分支 **76.2%**。
 ```
 
 外部验证：**asyncua 2.2.0**（Python，`pip install asyncua`）实测通过 ——
 `connect()` → `get_namespace_array()` → `get_children()` → 读/写点位 →
-只读点写回 `BadNotWritable`、类型错回 `BadTypeMismatch` → `translate_browsepaths_to_nodeids`。
+只读点写回 `BadNotWritable`、类型错回 `BadTypeMismatch` → `translate_browsepaths_to_nodeids` →
+**订阅（`create_subscription` + `subscribe_data_change` 收到变化通知）** →
+**150KB 大 payload 读写（分块）** → 属性 Variant 类型正确（`DataType` 是 NodeId、`AccessLevel` 只读=1）。
 
 ## 限制
 
-- 单连接串行处理请求（每连接一个读循环），不做请求并发流水线。
-- 不做 Chunk 重组（多块 `C` 帧会按单块处理）；单条消息须 ≤ `MaxMessageSize`。
+- 单连接串行处理请求（每连接一个读循环），不做请求并发流水线（`Publish` 例外：延迟响应）。
+- `QueueSize` / `DataChangeFilter` 只接受不生效（每次发布给最新值）。
 - 子节点/父引用是双向的（Browse 双向都能看到父子），但 `HasTypeDefinition`
   只回 `FolderType` / `BaseDataVariableType` 两个默认值。
+- 会话/订阅状态在内存里，进程重启即丢（无持久化）。

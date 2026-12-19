@@ -123,6 +123,14 @@ public static class SelfTest
             RoundTripVariant(OpcUaVariant.FromDateTime(new DateTime(2026, 12, 19, 2, 30, 0, DateTimeKind.Utc))), "UTC 时间");
         Check("Variant ByteString",
             RoundTripVariant(OpcUaVariant.FromByteString(new byte[] { 1, 2, 3, 0xFF })), "字节串");
+        Check("Variant NodeId",
+            RoundTripVariant(OpcUaVariant.FromNodeId(OpcUaNodeId.String(1, "Temperature"))), "NodeId");
+        Check("Variant QualifiedName",
+            RoundTripVariant(OpcUaVariant.FromQualifiedName(new OpcUaQualifiedName(1, "Pressure"))), "QualifiedName");
+        Check("Variant LocalizedText",
+            RoundTripVariant(OpcUaVariant.FromLocalizedText(new OpcUaLocalizedText("温度", "zh"))), "LocalizedText");
+        Check("Variant StatusCode",
+            RoundTripVariant(OpcUaVariant.FromStatusCode(0x80340000)), "StatusCode");
 
         // ---- 3. DataValue ----
         Check("DataValue 带时间戳", RoundTripDataValue(), "值+时间戳");

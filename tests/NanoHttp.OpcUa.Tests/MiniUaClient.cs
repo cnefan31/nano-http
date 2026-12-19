@@ -92,6 +92,53 @@ internal sealed class MiniUaClient : IAsyncDisposable
         return buffer.WrittenSpan.ToArray();
     }
 
+    /// <summary>把消息按块拆开发送（测试 chunk 重组）。<paramref name="chunkSize"/> 是每块消息体上限。</summary>
+    public async Task<(uint TypeId, byte[] Body)> SendChunkedRequestAsync(
+        uint requestTypeId, byte[] parameters, int chunkSize)
+    {
+        // 与 asyncua 一致：各块共用同一个 RequestId，但每块都有自己的
+        // 12 字节安全头(TokenId + SequenceNumber + RequestId) 和增量 SequenceNumber。
+        var body = new ArrayBufferWriter<byte>(parameters.Length + 32);
+        var bodyWriter = new OpcUaBinaryWriter(body);
+        bodyWriter.WriteNodeId(OpcUaNodeId.Numeric(0, requestTypeId));
+        Span<byte> payload = body.GetSpan(parameters.Length);
+        parameters.CopyTo(payload);
+        body.Advance(parameters.Length);
+
+        byte[] message = body.WrittenSpan.ToArray();
+        uint requestId = ++_requestId;
+
+        int offset = 0;
+        do
+        {
+            int take = Math.Min(chunkSize, message.Length - offset);
+            bool last = offset + take >= message.Length;
+
+            var frame = new ArrayBufferWriter<byte>(take + 24);
+            Span<byte> head = frame.GetSpan(12);
+            head[0] = (byte)'M'; head[1] = (byte)'S'; head[2] = (byte)'G';
+            head[3] = last ? (byte)'F' : (byte)'C';
+            BinaryPrimitives.WriteInt32LittleEndian(head.Slice(4, 4), take + 24);
+            BinaryPrimitives.WriteUInt32LittleEndian(head.Slice(8, 4), ChannelId);
+            frame.Advance(12);
+
+            var chunkWriter = new OpcUaBinaryWriter(frame);
+            chunkWriter.WriteUInt32(_tokenId);
+            chunkWriter.WriteUInt32(++_sequence);
+            chunkWriter.WriteUInt32(requestId);
+
+            Span<byte> bodySpan = frame.GetSpan(take);
+            message.AsSpan(offset, take).CopyTo(bodySpan);
+            frame.Advance(take);
+
+            await WriteRawAsync(frame.WrittenSpan.ToArray()).ConfigureAwait(false);
+            offset += take;
+        }
+        while (offset < message.Length);
+
+        return await ReceiveResponseAsync().ConfigureAwait(false);
+    }
+
     /// <summary>发送一条 MSG 请求，返回（响应 TypeId，响应体 reader 位置之后的数据）。</summary>
     public async Task<(uint TypeId, byte[] Body)> SendRequestAsync(uint requestTypeId, byte[] parameters)
     {
@@ -107,21 +154,86 @@ internal sealed class MiniUaClient : IAsyncDisposable
         buffer.Advance(parameters.Length);
 
         await SendAsync("MSG", "F", buffer.WrittenSpan.ToArray(), ChannelId).ConfigureAwait(false);
-        (string code, byte[] response) = await ReceiveAsync().ConfigureAwait(false);
-        if (code == "ERR")
+        return await ReceiveResponseAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>接收一条响应（自动重组服务端分块）。</summary>
+    private async Task<(uint TypeId, byte[] Body)> ReceiveResponseAsync()
+    {
+        var message = new ArrayBufferWriter<byte>(256);
+
+        while (true)
         {
-            var errReader = new OpcUaBinaryReader(response.AsSpan());
-            uint statusCode = errReader.ReadUInt32();
-            string? reason = errReader.ReadString();
-            throw new OpcUaDecodeException($"ERR 0x{statusCode:X8} {reason}");
+            (string code, string chunkType, byte[] payload) = await ReceiveWithChunkAsync().ConfigureAwait(false);
+            if (code == "ERR")
+            {
+                var errReader = new OpcUaBinaryReader(payload.AsSpan());
+                uint statusCode = errReader.ReadUInt32();
+                string? reason = errReader.ReadString();
+                throw new OpcUaDecodeException($"ERR 0x{statusCode:X8} {reason}");
+            }
+            message.Write(payload);
+            if (chunkType == "F") break;
         }
 
+        byte[] response = message.WrittenSpan.ToArray();
         var reader = new OpcUaBinaryReader(response.AsSpan());
         reader.ReadUInt32();   // TokenId
         reader.ReadUInt32();   // SequenceNumber
         reader.ReadUInt32();   // RequestId
         OpcUaNodeId responseTypeId = reader.ReadNodeId();
         return (responseTypeId.IsString ? 0u : responseTypeId.NumericIdentifier, response[reader.Position..]);
+    }
+
+    /// <summary>发出一个 Publish 请求但不等待响应（响应由服务端稍后推送）。</summary>
+    public async Task SendPublishRequestAsync(byte[] parameters)
+    {
+        var buffer = new ArrayBufferWriter<byte>(parameters.Length + 128);
+        var writer = new OpcUaBinaryWriter(buffer);
+        writer.WriteUInt32(_tokenId);
+        writer.WriteUInt32(_sequence);
+        writer.WriteUInt32(++_requestId);
+        writer.WriteNodeId(OpcUaNodeId.Numeric(0, 826));   // PublishRequest
+
+        Span<byte> payload = buffer.GetSpan(parameters.Length);
+        parameters.CopyTo(payload);
+        buffer.Advance(parameters.Length);
+
+        await SendAsync("MSG", "F", buffer.WrittenSpan.ToArray(), ChannelId).ConfigureAwait(false);
+    }
+
+    /// <summary>接收服务端推送的 PublishResponse。</summary>
+    public async Task<(uint TypeId, byte[] Body, uint RequestId)> ReceivePushedResponseAsync()
+    {
+        var message = new ArrayBufferWriter<byte>(256);
+        while (true)
+        {
+            (string code, string chunkType, byte[] payload) = await ReceiveWithChunkAsync().ConfigureAwait(false);
+            if (code == "ERR")
+            {
+                var errReader = new OpcUaBinaryReader(payload.AsSpan());
+                uint statusCode = errReader.ReadUInt32();
+                string? reason = errReader.ReadString();
+                throw new OpcUaDecodeException($"ERR 0x{statusCode:X8} {reason}");
+            }
+            message.Write(payload);
+            if (chunkType == "F") break;
+        }
+
+        byte[] response = message.WrittenSpan.ToArray();
+        var reader = new OpcUaBinaryReader(response.AsSpan());
+        reader.ReadUInt32();   // TokenId
+        reader.ReadUInt32();   // SequenceNumber
+        uint requestId = reader.ReadUInt32();
+        OpcUaNodeId responseTypeId = reader.ReadNodeId();
+        return (responseTypeId.IsString ? 0u : responseTypeId.NumericIdentifier, response[reader.Position..], requestId);
+    }
+
+    /// <summary>写原始字节到流（分块发送用）。</summary>
+    public async Task WriteRawAsync(byte[] frame)
+    {
+        await _stream.WriteAsync(frame).ConfigureAwait(false);
+        await _stream.FlushAsync().ConfigureAwait(false);
     }
 
     /// <summary>跳过 ResponseHeader，返回服务结果状态码。</summary>
@@ -151,19 +263,26 @@ internal sealed class MiniUaClient : IAsyncDisposable
         writer.WriteByte(0);
     }
 
-    private async Task<(string Code, byte[] Body)> ReceiveAsync()
+    private async Task<(string Code, string ChunkType, byte[] Body)> ReceiveWithChunkAsync()
     {
         byte[] head = await ReadExactAsync(8).ConfigureAwait(false);
         string code = $"{(char)head[0]}{(char)head[1]}{(char)head[2]}";
+        string chunkType = ((char)head[3]).ToString();
         int size = BinaryPrimitives.ReadInt32LittleEndian(head.AsSpan(4));
         byte[] rest = await ReadExactAsync(size - 8).ConfigureAwait(false);
 
         if (code is "MSG" or "OPN" or "CLO")
         {
             // 安全消息：前 4 字节是 ChannelId
-            return (code, rest[4..]);
+            return (code, chunkType, rest[4..]);
         }
-        return (code, rest);
+        return (code, chunkType, rest);
+    }
+
+    private async Task<(string Code, byte[] Body)> ReceiveAsync()
+    {
+        (string code, string _, byte[] body) = await ReceiveWithChunkAsync().ConfigureAwait(false);
+        return (code, body);
     }
 
     private async Task<byte[]> ReadExactAsync(int count)
