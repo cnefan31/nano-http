@@ -1,5 +1,43 @@
 # 变更记录
 
+## 1.4.4（2026-12-26）
+
+**Kestrel 上游安全补丁手工 backport**（按 `SECURITY.md` SOP 核对上游 `v10.0.0` → `v10.0.16`，上游 v10 最新已发至 v10.0.16）。
+
+### 上游核对结果
+
+- 本库直接移植的 13 个解析器源文件（`HttpParser.cs`、`HttpUtilities*`、`HttpCharacters` 等）在 v10.0.0 与
+  v10.0.16 之间 **逐文件 diff 为 0 行**，无需改动。
+- Kestrel HTTP/1 服务端层共 6 处改动：2 项需要 backport（见下），其余属 HTTP/2 / HTTP/3 / IIS / SignalR / Blazor /
+  WebUtilities / Minimal API / Identity 专属（本库不含这些组件，攻击面不存在）或本库已免疫（如 `AbortAsync` 直接关 socket，
+  不会触发 **CVE-2026-88092** 的 abort 后重解析未读字节问题）。逐条对照已写入 `SECURITY.md`。
+
+### 已 backport 的安全改动
+
+- **拒绝请求 target 中的字面量 `#`**（对齐上游 PR #70578，首入 tag `v10.0.16`）：
+  origin-form 与 absolute-form target 含字面量 `#` 回 **400 `InvalidRequestTarget`**；`%23` 编码不受影响；
+  CONNECT 的 authority-form 与 `OPTIONS *` 不查（与上游范围一致）。默认开启；兼容开关
+  `NanoHttpOptions.AllowFragmentInRequestTarget = true` 或 AppContext `Microsoft.AspNetCore.Server.Kestrel.AllowFragmentInRequestTarget`。
+- **TE+CL 并存请求处理后关闭连接**（对齐上游 PR #66671，首入 tag `v10.0.14`，RFC 9112 §6.1）：
+  仍以 chunked 处理当前请求（原 CL 移入 `X-Content-Length`），但响应带 `Connection: close` 并关闭连接，
+  管道里的后续请求不再被解析（实测修复前 keep-alive 继续处理了下一个管道请求）。兼容开关
+  `NanoHttpOptions.AllowKeepAliveAfterClTe = true` 或 AppContext `Microsoft.AspNetCore.Server.Kestrel.AllowKeepAliveAfterCLTE`。
+
+### 顺带修复的自发现缺陷
+
+- **keep-alive 复用连接的下一请求头解析错误不返回 400**：`_responseStarted` 只在 `DispatchRequestAsync` 复位，
+  若下一请求在**头解析阶段**抛 `NanoBadRequestException`（如 `Content-Length: abc`、Host 重复、字面量 `#`），
+  `WriteSimpleErrorAsync` 看到残留的 `_responseStarted == true` 直接 return，客户端只收到 EOF 收不到 400。
+  现 `ProcessRequestAsync` 开头先复位 `_responseStarted` / `_responseCompleted`。
+
+### 测试与文档
+
+- `tests/NanoHttp.Tests` **61 → 88**：上游 `#` 拒绝矩阵（origin-form 10 项 + absolute-form 10 项）、
+  `%23` 编码放行、兼容开关、OPTIONS `*`、复用缓存不绕过 `#` 检查、CL+TE 默认关闭（含管道下一条请求不执行）、
+  `AllowKeepAliveAfterClTe` 开关、复用连接头解析错误仍回 400。
+- `tools/security-test.sh` 25 → **27 项**（补字面量 `#` → 400、CL+TE 后 `Connection: close` 且不处理管道后续请求两项）。
+- `SECURITY.md` 新增「核对记录：v10.0.0 → v10.0.16」全表与不支持协议边界说明；`NOTICE` 基线注明已核对至 v10.0.16。
+
 ## 1.4.3（2026-12-19）
 
 **互操作缺陷修复 + 生产部署指南 + 协议级安全回归脚本**（按上一轮「上生产前的阻塞项」落地）。

@@ -22,6 +22,12 @@ internal sealed class RequestParseState
     public int HeaderCount;
     public bool ExpectContinue;
 
+    /// <summary>本次请求的原始 TE 与 CL 头是否同时存在（用于决定是否关闭 keep-alive，上游 PR #66671）。</summary>
+    public bool HadBothContentLengthAndTransferEncoding;
+
+    /// <summary>是否允许 origin-form / absolute-form 中出现字面量 <c>#</c>（默认 false，上游 PR #70578）。</summary>
+    public bool AllowFragmentInRequestTarget { get; set; }
+
     // 「上一请求的 target 字符串」缓存（与 Kestrel 的 _parsedRawTarget/_parsedPath/_parsedQueryString 同思路）：
     // 同一条 keep-alive 连接上连续发同一个 target（如压测的 /api/health）时直接复用上一请求的
     // 三个字符串，省掉 3 次分配；只有字节完全相同且编码标志一致才复用。
@@ -47,6 +53,7 @@ internal sealed class RequestParseState
         TransferEncodingValue = null;
         HeaderCount = 0;
         ExpectContinue = false;
+        HadBothContentLengthAndTransferEncoding = false;
     }
 }
 
@@ -115,6 +122,18 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
 
         ReadOnlySpan<byte> target = startLine[targetPath.Offset..];
         ReadOnlySpan<byte> pathBytes = target[..targetPath.Length];
+
+        // 上游 PR #70578（v10.0.16）：字面量 '#' 不属于 origin-form / absolute-form 的
+        // path-and-query 语法，代理与后端对 '#' 的切分不一致会绕路由/鉴权 → 直接 400。
+        // 上游只在 origin-form / absolute-form 检查；CONNECT（authority-form）与 OPTIONS * 不查。
+        // 必须放在 target 复用缓存判定之前，避免同 target 第二次请求绕过检查。
+        if (!_state.AllowFragmentInRequestTarget
+            && !_state.Method.Equals("CONNECT", StringComparison.OrdinalIgnoreCase)
+            && target.Contains((byte)'#')
+            && !(target.Length == 1 && target[0] == (byte)'*'))
+        {
+            NanoBadRequestExceptionFactory.Throw(RequestRejectionReason.InvalidRequestTarget, target.GetAsciiString());
+        }
 
         // 复用判定：字节与上一次完全相同，且「是否含百分号编码」的标志也相同。
         // 只要 target 相同，三段的切分也就相同（targetPath.Length 一致），可整体复用。
@@ -263,6 +282,7 @@ internal struct NanoHttp1ParsingHandler : IHttpHeadersHandler, IHttpRequestLineH
             // 原始 CL 值移到 X-Content-Length，避免上层误用 CL（走私防线）。
             if (_state.ContentLength >= 0)
             {
+                _state.HadBothContentLengthAndTransferEncoding = true;
                 _state.ContentLength = -1;
                 if (_headers.Remove("Content-Length") && _state.ContentLengthRaw is not null)
                 {

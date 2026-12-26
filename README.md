@@ -18,14 +18,14 @@
 ## 安装
 
 ```bash
-dotnet add package NanoHttp --version 1.4.3
-dotnet add package NanoHttp.Server --version 1.4.3
-dotnet add package NanoHttp.Mcp --version 1.4.3
-dotnet add package NanoHttp.OpcUa --version 1.4.3
+dotnet add package NanoHttp --version 1.4.4
+dotnet add package NanoHttp.Server --version 1.4.4
+dotnet add package NanoHttp.Mcp --version 1.4.4
+dotnet add package NanoHttp.OpcUa --version 1.4.4
 ```
 
 **发布状态**：四个包（`NanoHttp` · `NanoHttp.Server` · `NanoHttp.Mcp` · `NanoHttp.OpcUa`）
-均已发布到 nuget.org，当前版本 **1.4.3**（tag `v1.4.3`）。
+已发布到 nuget.org：**1.4.3**（tag `v1.4.3`）；1.4.4（含上游安全补丁 backport）已就绪，待打 tag `v1.4.4`。
 变更见 [CHANGELOG.md](CHANGELOG.md)，发布流程见 [docs/PUBLISHING.md](docs/PUBLISHING.md)。
 
 **每个 NuGet 包只附带自己的 README**（`src/<包>/README.md` 打包到包根 `README.md`），
@@ -74,10 +74,10 @@ nanohttp/
 ├─ samples/NanoHttp.Mcp.Sample/    MCP 示例（stdio / --http / --selftest）
 ├─ samples/NanoHttp.OpcUa.Sample/  OPC UA 示例（--port / --selftest）
 ├─ samples/NanoHttp.Launcher/     三协议主机：一个 DI 容器 + 一份数据 + HTTP/MCP/OPC UA + 可视化页面（--selftest）
-├─ tests/NanoHttp.Tests/           解析器语料 + 真实 socket 端到端测试（61 项）
+├─ tests/NanoHttp.Tests/           解析器语料 + 真实 socket 端到端测试（88 项）
 ├─ tests/NanoHttp.Mcp.Tests/       MCP 协议与传输测试（37 项）
 ├─ tests/NanoHttp.OpcUa.Tests/     OPC UA 编码 / 地址空间 / 协议 / 生产化测试（146 项）
-├─ tools/security-test.sh          25 项 HTTP 安全回归脚本
+├─ tools/security-test.sh          27 项 HTTP 安全回归脚本
 ├─ tools/bench.sh                  分路径压测（多轮中位数）
 ├─ tools/bench-ab.sh               JIT vs NativeAOT 对照
 ├─ tools/bench-compare.sh          与 NanoServer 同机交替 A/B 压测
@@ -202,7 +202,7 @@ opc.UpdateValue(tempId, 23.7);      // 业务侧更新，外部客户端立刻�
 export DOTNET_CLI_HOME=$PWD/../.dotnet-home        # 本机口径
 
 dotnet build NanoHttp.slnx -c Release
-dotnet test tests/NanoHttp.Tests         # 61 项：解析器语料 + 真实 socket 端到端
+dotnet test tests/NanoHttp.Tests         # 88 项：解析器语料 + 真实 socket 端到端
 dotnet test tests/NanoHttp.Mcp.Tests     # 37 项：MCP 协议 / 传输 / 会话 / 错误码
 dotnet test tests/NanoHttp.OpcUa.Tests   # 146 项：编码 / 地址空间 / 协议 / 订阅 / 并发
 
@@ -211,7 +211,7 @@ dotnet samples/NanoHttp.OpcUa.Sample/bin/Release/net10.0/nanohttp-opcua-sample.d
 
 dotnet samples/NanoHttp.Launcher/bin/Release/net10.0/nanohttp-launcher.dll --selftest          # 28/28
 
-# HTTP 安全回归（25 项）+ 协议级自测（14 项）
+# HTTP 安全回归（27 项）+ 协议级自测（14 项）
 dotnet samples/NanoHttp.Sample/bin/Release/net10.0/nanohttp-sample.dll &
 ./tools/security-test.sh 127.0.0.1 8091
 curl -sf --max-time 30 http://127.0.0.1:8091/api/protocol/selftest > /tmp/proto.json && python3 tools/proto-check.py /tmp/proto.json
@@ -220,13 +220,13 @@ curl -sf --max-time 30 http://127.0.0.1:8091/api/protocol/selftest > /tmp/proto.
 覆盖率（`coverlet.collector` + `--collect:"XPlat Code Coverage"`）：`NanoHttp.OpcUa` 行 **90.7%** /
 分支 **76.1%**；`NanoHttp.Mcp` 行 **74.8%** / 分支 **66.6%**。
 
-协议级安全回归：`./tools/security-test.sh`（HTTP 25 项）· `./tools/mcp-security-test.sh`（MCP 22 项）·
+协议级安全回归：`./tools/security-test.sh`（HTTP 27 项）· `./tools/mcp-security-test.sh`（MCP 22 项）·
 `./tools/opcua-security-test.sh`（OPC UA 8 项；加 `--auth` 跑生产加固配置 10 项）。
 生产部署前置动作见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 **外部验证**：官方 python `mcp` SDK 1.26.0 与 2.3.0（stdio 与 Streamable HTTP 两条传输）、
 **asyncua 2.2.0**（OPC UA：握手 / 浏览 / 读写 / 批量读 / TranslateBrowsePaths / 订阅 / 150 KB 分块）。
-HTTP 侧另有 25 项断言的安全回归脚本与 48 项浏览器测试台自测。
+HTTP 侧另有 27 项断言的安全回归脚本与 48 项浏览器测试台自测。
 
 ---
 
@@ -254,7 +254,7 @@ dotnet run --project samples/NanoHttp.OpcUa.Sample -- --port 4840   # OPC UA
 dotnet run --project samples/NanoHttp.Launcher                      # 三协议主机（HTTP 8095 含 /mcp 与可视化页面 + OPC UA 4841）
 ```
 
-命令行安全回归：`./tools/security-test.sh 127.0.0.1 8091`（25 项）。
+命令行安全回归：`./tools/security-test.sh 127.0.0.1 8091`（27 项）。
 
 ---
 

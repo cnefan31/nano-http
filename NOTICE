@@ -2,6 +2,8 @@ NanoHttp
 ========
 
 This product includes software adapted from dotnet/aspnetcore (Kestrel), tag v10.0.0.
+Upstream HTTP/1 changes through tag v10.0.16 were reviewed on 2026-12-26 and
+relevant Kestrel security backports applied (PR #70578, PR #66671; see SECURITY.md).
 
   Source: https://github.com/dotnet/aspnetcore
   Path:   src/Servers/Kestrel/Core/src/Internal/Http/

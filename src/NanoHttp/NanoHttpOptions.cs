@@ -36,4 +36,25 @@ public sealed class NanoHttpOptions
 
     /// <summary>优雅停机时等待在途请求结束的最长时间。</summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 允许 HTTP/1 请求 target 中出现字面量 <c>#</c>（origin-form 与 absolute-form）。默认 <c>false</c>（拒绝，回 400）。
+    /// <para>
+    /// 对齐 Kestrel v10.0.16 修复（上游 PR #70578）：RFC 9112 path-and-query 语法不允许字面量 <c>#</c>，
+    /// 若前端代理把 <c>#</c> 当片段分隔符而后端当路径字符，会造成路由/鉴权解析不一致。
+    /// <c>%23</c> 编码不受影响。对应上游 AppContext 开关 <c>Microsoft.AspNetCore.Server.Kestrel.AllowFragmentInRequestTarget</c>。
+    /// </para>
+    /// </summary>
+    public bool AllowFragmentInRequestTarget { get; set; }
+
+    /// <summary>
+    /// 收到同时含 <c>Transfer-Encoding</c> 与 <c>Content-Length</c> 的请求后，处理完当前请求仍保持 keep-alive。
+    /// 默认 <c>false</c>：以 TE 为准处理当前请求，响应后关闭连接（回 <c>Connection: close</c>）。
+    /// <para>
+    /// 对齐 Kestrel v10.0.14 修复（上游 PR #66671，RFC 9112 §6.1）：两种长度头并存可能是请求走私尝试，
+    /// 无论按哪种框架处理当前请求，都必须关闭连接。对应上游 AppContext 开关
+    /// <c>Microsoft.AspNetCore.Server.Kestrel.AllowKeepAliveAfterCLTE</c>。
+    /// </para>
+    /// </summary>
+    public bool AllowKeepAliveAfterClTe { get; set; }
 }

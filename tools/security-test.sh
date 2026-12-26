@@ -74,8 +74,29 @@ raw "TLS 握手打到明文 -> 400"     400 '\x16\x03\x01\x02\x00\x01\x00\x01\xf
 raw "超长请求行 -> 414"          414 "GET /$(python3 -c 'print("a"*9000)') HTTP/1.1\r\nHost: a\r\n\r\n"
 raw "超大头总量 -> 431"          431 "GET /api/health HTTP/1.1\r\nHost: a\r\nX-Fill: $(python3 -c 'print("a"*40000)')\r\n\r\n"
 
-echo "[2] 请求走私（CL+TE 冲突）"
+echo "[2] 请求走私（CL+TE 冲突 / target 片段）"
 raw "TE 末尾非 chunked（走私）-> 400" 400 'POST /api/echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n'
+raw "字面量 # 请求 target -> 400（上游 PR #70578）" 400 'GET /api/health#frag HTTP/1.1\r\nHost: a\r\n\r\n'
+# CL+TE：原 CL 移到 X-Content-Length，响应带 Connection: close 且不处理管道里的第二个请求（上游 PR #66671）
+out=$(python3 - "$HOST" "$PORT" <<'PYEOF'
+import socket, sys
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: a\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nhi\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+out = b""
+s.settimeout(3)
+try:
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        out += d
+except Exception:
+    pass
+s.close()
+txt = out.decode("latin1", "replace")
+print("ok" if ("connection: close" in txt.lower() and txt.count("HTTP/1.1 ") == 1) else "bad:" + txt[:80].replace("\r", " "))
+PYEOF
+)
+if [ "$out" = "ok" ]; then ok "CL+TE 后强制 Connection: close（PR #66671）" "close + 无复用"; else bad "CL+TE 后强制 Connection: close" "Connection: close + 1 响应" "$out"; fi
 
 echo "[3] 路径穿越与隐藏文件"
 expect "..%2F..%2Fetc%2Fpasswd -> 403/404" 403 --path-as-is "$BASE/..%2F..%2Fetc%2Fpasswd"

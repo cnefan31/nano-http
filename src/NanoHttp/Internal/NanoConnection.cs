@@ -106,6 +106,8 @@ internal sealed class NanoConnection
         _dateCache = dateCache;
         _connectionCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
         _connectionCt = _connectionCts.Token;
+        _parseState.AllowFragmentInRequestTarget = options.AllowFragmentInRequestTarget
+            || AppContext.TryGetSwitch("Microsoft.AspNetCore.Server.Kestrel.AllowFragmentInRequestTarget", out bool allowFragment) && allowFragment;
         _handler = new NanoHttp1ParsingHandler(_parseState, _requestHeaders, _limits, validateHost: true, _previousHeaderValues);
         _readTimeoutTimer = new Timer(static state => ((NanoConnection)state!).OnReadTimeout(), this, Timeout.Infinite, Timeout.Infinite);
 
@@ -212,6 +214,11 @@ internal sealed class NanoConnection
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> ProcessRequestAsync()
     {
+        // 上一请求的响应状态不能留到本请求的「解析阶段」：_responseStarted 若残留为 true，
+        // 本请求头解析抛 NanoBadRequestException 时 WriteSimpleErrorAsync 会因
+        // _responseStarted==true 直接 return，客户端收不到 400 只看到连接关闭（EOF）。
+        _responseStarted = false;
+        _responseCompleted = false;
         _hasStartLine = false;
         _parseState.Reset();
         _requestHeaders.Clear();
@@ -373,6 +380,15 @@ internal sealed class NanoConnection
             else if (connectionHeader.Contains("keep-alive", StringComparison.OrdinalIgnoreCase)) keepAlive = true;
         }
         if (_server.IsStopping) keepAlive = false;
+
+        // 上游 PR #66671（v10.0.14，RFC 9112 §6.1）：同时带 Transfer-Encoding 和 Content-Length
+        // 的请求即使以 TE 为准正常处理，响应后也必须关闭连接（可设 AppContext 开关兼容旧行为）。
+        if (_parseState.HadBothContentLengthAndTransferEncoding
+            && !_options.AllowKeepAliveAfterClTe
+            && !(AppContext.TryGetSwitch("Microsoft.AspNetCore.Server.Kestrel.AllowKeepAliveAfterCLTE", out bool allowClTeKeepAlive) && allowClTeKeepAlive))
+        {
+            keepAlive = false;
+        }
 
         // 记下来供响应头使用：客户端要求 close 时必须回 Connection: close，
         // 否则客户端会以为连接可复用，而我们随即关闭——表现为对端复用旧连接失败。

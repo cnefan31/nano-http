@@ -828,4 +828,155 @@ public class ServerTests
         }
         Assert.Contains("got:5", sb.ToString());
     }
+
+    // ---------------- 上游安全补丁 backport（PR #70578 / PR #66671） ----------------
+
+    // 上游 HttpParsingData.FragmentRequestTargetData（dotnet/aspnetcore PR #70578）
+    public static IEnumerable<object[]> FragmentRequestTargetData
+        => from target in new[] { "/#", "/a#b?q=v", "/a?q=v#", "/%61#b", "/%61?q=v#" }
+           from version in new[] { "HTTP/1.0", "HTTP/1.1" }
+           select new object[] { target, version };
+
+    [Theory]
+    [MemberData(nameof(FragmentRequestTargetData))]
+    public async Task LiteralFragmentInOriginFormTargetIsRejected(string target, string version)
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        string response = await server.RawAsync($"GET {target} {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 400", response);
+    }
+
+    [Theory]
+    [MemberData(nameof(FragmentRequestTargetData))]
+    public async Task LiteralFragmentInAbsoluteFormTargetIsRejected(string target, string version)
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        string response = await server.RawAsync($"GET http://localhost{target} {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 400", response);
+    }
+
+    [Fact]
+    public async Task EncodedFragmentInTargetIsAccepted()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync(req.Target));
+        // %23 不是字面量 #，必须放行（上游 PR #70578 的 EncodedFragmentInRequestTarget_Accepted）
+        foreach (string target in new[] { "/%23", "/a?q=%23", "http://localhost/%23", "http://localhost/a?q=%23" })
+        {
+            string response = await server.RawAsync($"GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            Assert.StartsWith("HTTP/1.1 200", response);
+        }
+    }
+
+    [Fact]
+    public async Task AllowFragmentInRequestTargetOptionRestoresOldBehavior()
+    {
+        await using var server = await TestServer.StartAsync(
+            (req, res) => res.WriteAsync("target:" + req.Target),
+            options => options.AllowFragmentInRequestTarget = true);
+
+        string response = await server.RawAsync("GET /a#b?q=v HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 200", response);
+    }
+
+    [Fact]
+    public async Task OptionsAsteriskIsNotRejectedByFragmentCheck()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        string response = await server.RawAsync("OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        Assert.StartsWith("HTTP/1.1 200", response);
+    }
+
+    [Fact]
+    public async Task ContentLengthPlusTransferEncodingClosesConnectionByDefault()
+    {
+        int handled = 0;
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            Interlocked.Increment(ref handled);
+            byte[] b = new byte[16];
+            int n = await req.InputStream.ReadAsync(b);
+            await res.WriteAsync("len:" + n);
+        });
+
+        // 上游 PR #66671（v10.0.14）：CL+TE 并存时按 TE 处理当前请求，但响应后关闭连接，
+        // 即使客户端显式请求 keep-alive 也不能复用，管道里的下一个请求不得被当作独立请求解析。
+        string response = await server.RawAsync(
+            "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n" +
+            "2\r\nhi\r\n0\r\n\r\n" +
+            "GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+
+        Assert.Contains("HTTP/1.1 200", response);
+        Assert.Contains("Connection: close", response, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("len:2", response);
+        Assert.DoesNotContain("len:0", response);   // 第二个请求未被执行
+        Assert.Equal(1, Volatile.Read(ref handled));
+    }
+
+    [Fact]
+    public async Task RepeatedLiteralFragmentOnKeepAliveIsStillRejected()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+        // 第一次 /ok 进 target 缓存，接着两次 /ok#x：每次都必须过 '#' 检查（不被缓存跳过）
+        string response = await server.RawAsync(
+            "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n" +
+            "GET /ok#x HTTP/1.1\r\nHost: a\r\n\r\n" +
+            "GET /ok#x HTTP/1.1\r\nHost: a\r\n\r\n", timeoutMs: 2000);
+        Assert.Contains("HTTP/1.1 200", response);
+        Assert.Contains("HTTP/1.1 400", response);
+    }
+
+    [Fact]
+    public async Task MalformedSecondRequestOnKeepAliveStillReceives400()
+    {
+        await using var server = await TestServer.StartAsync((req, res) => res.WriteAsync("ok"));
+
+        using var socket = new System.Net.Sockets.Socket(
+            System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream,
+            System.Net.Sockets.ProtocolType.Tcp);
+        await socket.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var stream = new System.Net.Sockets.NetworkStream(socket, ownsSocket: false);
+        byte[] buf = new byte[4096];
+
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("GET /ok HTTP/1.1\r\nHost: a\r\n\r\n"));
+        int first = await stream.ReadAsync(buf, new CancellationTokenSource(3000).Token);
+        Assert.Contains("200 OK", Encoding.ASCII.GetString(buf, 0, first));
+
+        // 第二个请求头里 Content-Length 非法：必须回 400，而不是因为上一请求的 _responseStarted 残留而静默 EOF。
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("POST /ok HTTP/1.1\r\nHost: a\r\nContent-Length: abc\r\n\r\n"));
+        using var cts = new CancellationTokenSource(3000);
+        var sb = new StringBuilder();
+        try
+        {
+            while (true)
+            {
+                int n = await stream.ReadAsync(buf, cts.Token);
+                if (n == 0) break;
+                sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+            }
+        }
+        catch (OperationCanceledException) { }
+        Assert.StartsWith("HTTP/1.1 400", sb.ToString());
+    }
+
+    [Fact]
+    public async Task AllowKeepAliveAfterClTeOptionRestoresKeepAlive()
+    {
+        await using var server = await TestServer.StartAsync(async (req, res) =>
+        {
+            byte[] b = new byte[16];
+            int n = await req.InputStream.ReadAsync(b);
+            await res.WriteAsync("len:" + n);
+        }, options => options.AllowKeepAliveAfterClTe = true);
+
+        string response = await server.RawAsync(
+            "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n" +
+            "2\r\nhi\r\n0\r\n\r\n" +
+            "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+            timeoutMs: 2000);
+
+        Assert.Contains("Connection: keep-alive", response, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("len:2", response);
+        Assert.Contains("len:3", response);
+    }
 }
