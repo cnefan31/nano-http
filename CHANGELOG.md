@@ -1,5 +1,22 @@
 # 变更记录
 
+## 1.4.5（2026-12-26）
+
+### 新增
+
+- **NuGet 包独立图标**（`PackageIcon`）：四个包原先都没配图标，NuGet 页面显示默认「盒子」占位图（与 LiteDB 默认图标撞脸）。
+  现在新增 `assets/icons/` 下 4 张原创 512×512 PNG（深海军蓝圆角底 + 顶部字标 `NH` / `SV` / `MCP` / `UA` +
+  底部数据包流向节点链，四色区分：靛蓝 / 青 / 紫 / 绿，单张约 21–32 KB）：
+  - `NanoHttp` → `nanohttp.png`（`NH`，靛蓝）
+  - `NanoHttp.Server` → `nanohttp-server.png`（`SV`，青）
+  - `NanoHttp.Mcp` → `nanohttp-mcp.png`（`MCP`，紫）
+  - `NanoHttp.OpcUa` → `nanohttp-opcua.png`（`UA`，绿）
+- CI / release 的「包内 README 检查」同时校验各 nupkg 内的 `icon.png` 与 `assets/icons/` 源文件逐字节一致。
+
+### 变更
+
+- 四包版本 1.4.4 → 1.4.5（已发布版本在 NuGet 上不可覆盖，包图标随新版本发布生效）。
+
 ## 1.4.4（2026-12-26）
 
 **Kestrel 上游安全补丁手工 backport**（按 `SECURITY.md` SOP 核对上游 `v10.0.0` → `v10.0.16`，上游 v10 最新已发至 v10.0.16）。

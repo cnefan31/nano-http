@@ -134,6 +134,12 @@ jobs:
               "NanoHttp.Mcp": "src/NanoHttp.Mcp/README.md",
               "NanoHttp.OpcUa": "src/NanoHttp.OpcUa/README.md",
           }
+          icons = {
+              "NanoHttp": "assets/icons/nanohttp.png",
+              "NanoHttp.Server": "assets/icons/nanohttp-server.png",
+              "NanoHttp.Mcp": "assets/icons/nanohttp-mcp.png",
+              "NanoHttp.OpcUa": "assets/icons/nanohttp-opcua.png",
+          }
           bad = 0
           for pkg, src in pkgs.items():
               # 用精确正则：glob 的 f"{pkg}.*.nupkg" 会把 NanoHttp.Mcp.1.4.1.nupkg 也匹配进来
@@ -148,7 +154,13 @@ jobs:
                   expected = pathlib.Path(src).read_bytes()
                   if packed != expected:
                       print(f"::error::{pkg} 包内 README.md 与 {src} 不一致"); bad += 1; continue
-                  print(f"ok  {pkg}: README.md {len(packed)} 字节，与 {src} 一致")
+                  # 包内图标必须与 assets/icons/ 源文件逐字节一致
+                  expected_icon = pathlib.Path(icons[pkg]).read_bytes()
+                  if "icon.png" not in z.namelist():
+                      print(f"::error::{pkg} 包内没有 icon.png"); bad += 1; continue
+                  if z.read("icon.png") != expected_icon:
+                      print(f"::error::{pkg} 包内 icon.png 与 {icons[pkg]} 不一致"); bad += 1; continue
+                  print(f"ok  {pkg}: README.md {len(packed)} 字节 + icon.png {len(expected_icon)} 字节，一致")
           sys.exit(1 if bad else 0)
           PYCHK
 
