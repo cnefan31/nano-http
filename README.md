@@ -25,7 +25,7 @@ dotnet add package NanoHttp.OpcUa --version 1.5.0
 ```
 
 **发布状态**：四个包（`NanoHttp` · `NanoHttp.Server` · `NanoHttp.Mcp` · `NanoHttp.OpcUa`）
-均已发布到 nuget.org，当前版本 **1.4.5**（tag `v1.4.5`）。
+均已发布到 nuget.org，当前版本 **1.5.0**（tag `v1.5.0`）。
 变更见 [CHANGELOG.md](CHANGELOG.md)，发布流程见 [docs/PUBLISHING.md](docs/PUBLISHING.md)。
 
 **每个 NuGet 包只附带自己的 README**（`src/<包>/README.md` 打包到包根 `README.md`），
