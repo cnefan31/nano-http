@@ -1,5 +1,42 @@
 # 变更记录
 
+## 1.5.0（2027-01-02）
+
+落地 [issue #1](https://github.com/cnefan31/nano-http/issues/1) 建议顺序的前四项（1 → 2 → 3 → 4），
+保持零反射、NativeAOT 友好与 1.x 兼容性；剩余四项（HTTP/2、SPA rewrite、持久化/契约生态）未动。
+
+### 新增
+
+- **1【高】路由路径参数捕获**：`MapGet("/api/items/{id}", ...)` 支持整段 `{name}`，
+  按出现顺序暴露 `req.RouteValues`（只读、键忽略大小写）。字面量段优先于参数段；
+  `*` 与 `{name}` 共存时按字面量段数降序匹配；非法段（`pre-{id}` / `{}` / `{a/b}`）注册期抛 `ArgumentException`。
+  无参数路由匹配路径仍零分配，带参数路由只在命中后截取段值。
+- **2【高】`multipart/form-data` 流式解析**：`req.ParseMultipart(options?)` → `NanoMultipartForm`，
+  `await foreach` 逐个产出 `NanoMultipartPart`（`Name` / `FileName` / `ContentType` / `InputStream` /
+  `ReadAsStringAsync` / `CopyToAsync`）。边界按 RFC 2046 校验（≤70 bchars），流式跨块搜索合法分隔符
+  （`
+--boundary` 后必须 `
+` 或 `--`，含相似内容不误切），限额 `MaxPartSize` / `MaxParts` /
+  `MaxTotalSize` / `MaxHeaderBytes`，超限抛 `InvalidDataException`（业务可回 413）。
+- **3【中】SSE 断连感知与帮助类**：连接读泵在 EOF/异常时取消 `RequestAborted`，
+  让长时推送处理器立即感知客户端断开；新增 `SseWriter.StartSseAsync` / `WriteSseAsync`（断连返回 `false`，
+  支持 `id`/`event`/`retry`/多行 `data`）/ `WriteSseCommentAsync`，
+  以及 `req.LastEventId()` / `WaitForDisconnectAsync()` / `RegisterDisconnect(callback)`。
+- **4【中】可选响应压缩中间件**：`web.UseCompression(options?)` 协商 br / gzip（br 优先、尊重 `q=0`），
+  默认 1024 字节阈值，仅压缩文本 / JSON / JS / SVG / WASM / XML；与 `Range`/206、204/304 的交互明确：
+  `Range` 请求跳过压缩，压缩时移除 `Content-Length`（改 chunked）、追加 `Vary: Accept-Encoding`、
+  给 ETag 追加 `-br`/`-gzip` 避免 304 验证器混淆。
+- 为支持 Server 层设置响应体包装，新增 `NanoHttp.csproj` 的 `InternalsVisibleTo("NanoHttp.Server")`；
+  默认热路径（无 `BodyOverride`）保持原有 `WriteStringBodyAsync` 合并写出，性能无回退。
+
+### 测试与验证
+
+- `tests/NanoHttp.Tests` **88 → 127**：新增 `RouteTableTests`(12)、`RouteValuesE2ETests`(3)、
+  `MultipartTests`(9)、`SseTests`(3)、`CompressionTests`(12)。
+- 三套测试 127 / 37 / 146，三个 selftest 21 / 20 / 28，`security-test.sh` 27 / 27，协议自测 14 / 14，
+  NativeAOT 发布零 IL 警告。
+- AOT 产物快检：`/api/health` `-c 1` 16,787 req/s、`-c 100` 137,191 req/s（较 1.4.5 无回退）。
+
 ## 1.4.5（2026-12-26）
 
 ### 新增

@@ -12,12 +12,12 @@ CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger`
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.Server --version 1.4.5
+dotnet add package NanoHttp.Server --version 1.5.0
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp` | 1.4.5（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
+| `NanoHttp` | 1.5.0（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
 | `Microsoft.Extensions.Logging.Abstractions` | 10.0.13 | `ILogger` 结构化日志 |
 | `Microsoft.Extensions.DependencyInjection.Abstractions` | 10.0.13 | 每请求 DI 作用域 |
 | `Microsoft.Extensions.Hosting.Abstractions` | 10.0.13 | `IHostedService` / 通用主机 |
@@ -100,14 +100,20 @@ await server.StartAsync();
 
 ### 路由匹配
 
-- 精确段匹配 + `*` 通配尾段（`/api/files/*`）。
+- 精确段匹配 + `*` 单段通配 + `{name}` 路径参数捕获（如 `MapGet("/api/items/{id}", ...)` → `req.RouteValues["id"]`）。
+  字面量段越多越具体，同具体度后注册者优先；参数名大小写不敏感，双花括号必须独占一段（不支持 `pre-{id}`）。
 - 未命中 → 404；命中路径但方法不符 → 405（带 `Allow` 头）。
-- 路径写在解析层已解码并折叠点段，路由表不再二次解码。
+- 路径写在解析层已解码并折叠点段，路由表不再二次解码；无参数路由匹配仍零分配。
 
 ### 中间件
 
 `MiddlewareDelegate` = `(NanoRequest, NanoResponse) => Task<bool>`，返回 `false` 表示本层已写出响应。
 `MiddlewarePipeline` 有 `Use` / `Clear` / `InvokeAsync(req, res, ct)`；内置 `AuthMiddleware.Jwt / SimpleToken / BearerToken`。
+
+`UseCompression(Action<CompressionOptions>?)`：可选 br / gzip 响应压缩，需注册在 `UseStaticFiles` 前。
+协商 `Accept-Encoding`（br 优先、尊重 `q=0`），默认阈值 1024 字节，仅压缩文本 / JSON / JS / SVG / WASM / XML；
+带 `Range` 请求与 204/304 自动跳过；压缩时去掉 `Content-Length`（改 chunked）、加 `Vary: Accept-Encoding`、
+给 ETag 追加 `-br` / `-gzip` 后缀避免 304 验证器混淆。
 
 ---
 
@@ -130,6 +136,18 @@ await server.StartAsync();
 
 `ChunkWriter`：`WriteTextAsync(text, ct?)`、`WriteBytesAsync(bytes, ct?)`、
 `WriteStreamAsync(stream, bufferSize?, ct?)` —— 未知长度正文走 chunked。
+
+`SseWriter`：`StartSseAsync(ct?)`（设 `Content-Type: text/event-stream` / `Cache-Control: no-cache` /
+`X-Accel-Buffering: no` 并立即刷头）、`WriteSseAsync(data?, event?, id?, retry?, ct?)` → `Task<bool>`
+（多行走 `data:`，客户端断开返回 `false`）、`WriteSseCommentAsync(comment, ct?)`（心跳注释）；
+配合 `req.LastEventId()`、`req.WaitForDisconnectAsync()`、`req.RegisterDisconnect(callback)` 感知客户端取消
+（连接读泵在 EOF 时取消 `RequestAborted`）。
+
+`MultipartRequestExtensions.ParseMultipart(options?)` → `NanoMultipartForm`：流式解析
+`multipart/form-data`，逐个 `await foreach` 产出 `NanoMultipartPart`（`Name` / `FileName` / `ContentType` /
+`InputStream` / `ReadAsStringAsync()` / `CopyToAsync()`），不把整个请求体读进内存；
+`NanoMultipartOptions` 控制 `MaxPartSize`(64MB) / `MaxParts`(64) / `MaxTotalSize`(128MB) /
+`MaxHeaderBytes`(16KB) / `MaxBoundaryLength`(70，RFC 2046 校验)，超限抛 `InvalidDataException`（可回 413）。
 
 `FileTransfer`：`SendFileAsync(path, asAttachment?, request?, ct?)`（传 `request` 且带 `Range` 时回 206 分段 + `Content-Range` / `Accept-Ranges`，适合视频拖动）、
 `SendStreamAsync(stream, contentType, isLive?, ct?)`。

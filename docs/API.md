@@ -60,7 +60,7 @@ ALPN 固定只宣告 `http/1.1`。
 | 分类 | 成员 |
 |---|---|
 | 路由 | `Map` `MapGet` `MapPost` `MapPut` `MapDelete` `MapPatch` `ClearRoutes` `Routes` `RouteCount` |
-| 中间件 | `Use(MiddlewareDelegate)` `UseStaticFiles(prefix, root, maxAge[, logger])` |
+| 中间件 | `Use(MiddlewareDelegate)` `UseStaticFiles(prefix, root, maxAge[, logger])` `UseCompression(Action<CompressionOptions>?)` |
 | 鉴权 | `UseJwtAuth(secret[, cleanupInterval, clockSkew, logger])` `UseSimpleToken` `UseBearerToken` `AllowAnonymous(path)` `WhiteList` `Blacklist` |
 | CORS | `UseCors(allowedOrigin = null)`（默认只回显同源；拒绝 `null`） |
 | 限流 | `UseRateLimit(RateLimiter, keySelector?)` |
@@ -79,7 +79,11 @@ ALPN 固定只宣告 `http/1.1`。
 |---|---|
 | `request.ReadBodyAsString[Async]()` | 同名 |
 | `request.GetQuery(key)` / `GetQuery<T>(key)` | 同名 |
-| `request.ParseQuery()` / `ParseForm()` | 同名 |
+| `request.ParseQuery()` / `ParseForm()` | 同名（`ParseForm` 仅 urlencoded；multipart 用 `ParseMultipart()`） |
+| `request.RouteValues` | `IReadOnlyDictionary<string,string>`，路径参数捕获（如 `{id}`） |
+| `request.ParseMultipart(options?)` | `NanoMultipartForm`，流式 multipart/form-data |
+| `request.LastEventId()` / `WaitForDisconnectAsync()` / `RegisterDisconnect()` | SSE 断连感知 |
+| `response.StartSseAsync()` / `WriteSseAsync()` / `WriteSseCommentAsync()` | SSE 写出，断连返回 `false` |
 | `request.GetToken()` / `ExtractToken()` / `TryGetCookie()` | 同名（cookie 名 `nano_token`） |
 | `response.WriteAsync/WriteJsonAsync/WriteNoContent/WriteErrorAsync/SetHeader` | 同名，`WriteNoContent` 变为 `WriteNoContentAsync` |
 | `response.SendFileAsync/SendStreamAsync/SendFileAsync(Range)` | 同名 |

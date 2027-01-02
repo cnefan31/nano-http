@@ -76,6 +76,25 @@ public sealed class NanoRequest
 
     private Dictionary<string, string>? _query;
     private Dictionary<string, string>? _cookies;
+    private Dictionary<string, string>? _routeValues;
+
+    private static readonly IReadOnlyDictionary<string, string> EmptyRouteValues =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 路由路径参数（如 <c>/api/items/{id}</c> 命中 <c>/api/items/42</c> 时 <c>RouteValues["id"] == "42"</c>）。
+    /// 键忽略大小写；未命中参数路由时为空字典，零分配。请求对象复用时会在下次请求前清空。
+    /// </summary>
+    public IReadOnlyDictionary<string, string> RouteValues => _routeValues ?? EmptyRouteValues;
+
+    /// <summary>由路由匹配填入捕获值；只在命中含参数路由时分配。</summary>
+    internal void SetRouteValues(string[]? names, string[]? values)
+    {
+        if (names is null || names.Length == 0 || values is null) return;
+        var dict = new Dictionary<string, string>(names.Length, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < names.Length && i < values.Length; i++) dict[names[i]] = values[i];
+        _routeValues = dict;
+    }
 
     /// <summary>查询参数（键忽略大小写，值取首个）。惰性解析并缓存。</summary>
     public IReadOnlyDictionary<string, string> Query => _query ??= ParseQueryString(QueryString);
@@ -188,5 +207,6 @@ public sealed class NanoRequest
         RequestAborted = default;
         _query = null;
         _cookies = null;
+        _routeValues = null;
     }
 }

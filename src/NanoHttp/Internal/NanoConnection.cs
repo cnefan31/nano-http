@@ -204,6 +204,10 @@ internal sealed class NanoConnection
         finally
         {
             _inputPipe.Writer.Complete();
+            // 读泵结束（对端关闭/半关或连接异常）意味着客户端不再发送任何字节。
+            // 必须取消连接令牌，让 SSE / 流式转发等长时处理器通过 RequestAborted
+            // 立即感知断连，而不是继续生成数据直到下一次写失败。
+            try { _connectionCts.Cancel(); } catch (ObjectDisposedException) { }
         }
     }
 

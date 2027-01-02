@@ -40,14 +40,23 @@ public sealed class NanoResponse
     /// <summary>
     /// 响应体写入流。写入即开始响应（自动采用 Content-Length 或 chunked）。
     /// </summary>
-    public Stream Body => _connection.ResponseBodyStream;
+    public Stream Body => BodyOverride ?? _connection.ResponseBodyStream;
+
+    /// <summary>中间件可临时替换响应体流（如响应压缩）；请求结束后复位。</summary>
+    internal Stream? BodyOverride { get; set; }
+
+    /// <summary>响应完成前的钩子（用于结束压缩流等）；只执行一次。</summary>
+    internal Func<Task>? OnCompleteAsync { get; set; }
 
     /// <summary>结束响应。若尚未写任何正文，会以已设的 StatusCode/Headers 写一个空响应。</summary>
-    public ValueTask CompleteAsync(CancellationToken ct = default)
+    public async ValueTask CompleteAsync(CancellationToken ct = default)
     {
-        if (IsCompleted) return default;
+        if (IsCompleted) return;
         IsCompleted = true;
-        return _connection.CompleteResponseAsync(ct);
+        Func<Task>? hook = OnCompleteAsync;
+        OnCompleteAsync = null;
+        if (hook is not null) await hook().ConfigureAwait(false);
+        await _connection.CompleteResponseAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>立即中断连接，不发任何数据。用于异常兜底。</summary>
@@ -106,7 +115,15 @@ public sealed class NanoResponse
     {
         if (text.Length > 0)
         {
-            await _connection.WriteStringBodyAsync(text, ct).ConfigureAwait(false);
+            if (BodyOverride is not null)
+            {
+                await BodyOverride.WriteAsync(Encoding.UTF8.GetBytes(text), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // 热路径：直接把字符串编码送进连接的合并写缓冲，避免中间 byte[]。
+                await _connection.WriteStringBodyAsync(text, ct).ConfigureAwait(false);
+            }
         }
         await CompleteAsync(ct).ConfigureAwait(false);
     }

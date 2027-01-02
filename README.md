@@ -18,10 +18,10 @@
 ## 安装
 
 ```bash
-dotnet add package NanoHttp --version 1.4.5
-dotnet add package NanoHttp.Server --version 1.4.5
-dotnet add package NanoHttp.Mcp --version 1.4.5
-dotnet add package NanoHttp.OpcUa --version 1.4.5
+dotnet add package NanoHttp --version 1.5.0
+dotnet add package NanoHttp.Server --version 1.5.0
+dotnet add package NanoHttp.Mcp --version 1.5.0
+dotnet add package NanoHttp.OpcUa --version 1.5.0
 ```
 
 **发布状态**：四个包（`NanoHttp` · `NanoHttp.Server` · `NanoHttp.Mcp` · `NanoHttp.OpcUa`）
@@ -74,7 +74,7 @@ nanohttp/
 ├─ samples/NanoHttp.Mcp.Sample/    MCP 示例（stdio / --http / --selftest）
 ├─ samples/NanoHttp.OpcUa.Sample/  OPC UA 示例（--port / --selftest）
 ├─ samples/NanoHttp.Launcher/     三协议主机：一个 DI 容器 + 一份数据 + HTTP/MCP/OPC UA + 可视化页面（--selftest）
-├─ tests/NanoHttp.Tests/           解析器语料 + 真实 socket 端到端测试（88 项）
+├─ tests/NanoHttp.Tests/           解析器语料 + 真实 socket 端到端测试（127 项）
 ├─ tests/NanoHttp.Mcp.Tests/       MCP 协议与传输测试（37 项）
 ├─ tests/NanoHttp.OpcUa.Tests/     OPC UA 编码 / 地址空间 / 协议 / 生产化测试（146 项）
 ├─ tools/security-test.sh          27 项 HTTP 安全回归脚本
@@ -202,7 +202,7 @@ opc.UpdateValue(tempId, 23.7);      // 业务侧更新，外部客户端立刻�
 export DOTNET_CLI_HOME=$PWD/../.dotnet-home        # 本机口径
 
 dotnet build NanoHttp.slnx -c Release
-dotnet test tests/NanoHttp.Tests         # 88 项：解析器语料 + 真实 socket 端到端
+dotnet test tests/NanoHttp.Tests         # 127 项：解析器语料 + 真实 socket 端到端
 dotnet test tests/NanoHttp.Mcp.Tests     # 37 项：MCP 协议 / 传输 / 会话 / 错误码
 dotnet test tests/NanoHttp.OpcUa.Tests   # 146 项：编码 / 地址空间 / 协议 / 订阅 / 并发
 

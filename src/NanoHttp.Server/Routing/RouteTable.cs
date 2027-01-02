@@ -26,11 +26,17 @@ public sealed class RouteEntry
     /// <summary>原始注册顺序，越小越先匹配（精准路由优先于通配路由由分层保证）。</summary>
     public int Order { get; init; }
 
-    /// <summary>是否含通配段。</summary>
-    public bool IsWildcard => Path.Contains('*');
+    /// <summary>是否含通配段或路径参数段。</summary>
+    public bool IsWildcard => Path.Contains('*') || HasParameters;
 
     /// <summary>通配路由的段数组，段数决定匹配优先级。</summary>
     public string[] Segments { get; init; } = Array.Empty<string>();
+
+    /// <summary>按出现顺序排列的路径参数名（如 <c>/api/{id}/tags/{tag}</c> → <c>["id","tag"]</c>）。</summary>
+    public string[] ParameterNames { get; init; } = Array.Empty<string>();
+
+    /// <summary>是否含 <c>{name}</c> 路径参数。</summary>
+    public bool HasParameters => ParameterNames.Length > 0;
 }
 
 /// <summary>
@@ -61,13 +67,17 @@ public sealed class RouteTable
         string? normalizedMethod = string.IsNullOrWhiteSpace(method) ? null : method.Trim().ToUpperInvariant();
         int order = Interlocked.Increment(ref _order);
 
+        string[] segments = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string[] parameterNames = ParseParameterNames(segments);
+
         var entry = new RouteEntry
         {
             Path = normalizedPath,
             Method = normalizedMethod,
             Handler = handler,
             Order = order,
-            Segments = normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries),
+            Segments = segments,
+            ParameterNames = parameterNames,
         };
 
         lock (_writeLock)
@@ -82,8 +92,8 @@ public sealed class RouteTable
                 next.RemoveAll(e => string.Equals(e.Path, normalizedPath, StringComparison.OrdinalIgnoreCase)
                                     && e.Method == normalizedMethod);
                 next.Add(entry);
-                // 段数多者更具体，先匹配。
-                next.Sort((a, b) => b.Order.CompareTo(a.Order));
+                // 字面量段多的更具体；相同具体度时后注册者优先（保持既有顺序语义）。
+                next.Sort(CompareSpecificity);
                 _wildcard[entry.Segments.Length] = next.ToArray();
             }
             else
@@ -140,22 +150,37 @@ public sealed class RouteTable
             {
                 if (!_wildcard.TryGetValue(len, out RouteEntry[]? snapshot)) continue;
 
-                RouteMatch found = default;
-                bool hit = false;
+                string[]? shapeAllow = null;
                 foreach (RouteEntry entry in snapshot)
                 {
-                    if (SegmentsMatch(entry.Segments, span, ranges, parts))
+                    if (!SegmentsShapeMatch(entry.Segments, span, ranges, parts)) continue;
+
+                    // 同段数下，先按方法挑，再退到任意方法；命中即返回第一个。
+                    if (string.Equals(entry.Method, method, StringComparison.OrdinalIgnoreCase) || entry.Method is null)
                     {
-                        // 同段数下，先按方法挑，再退到任意方法；命中即返回第一个。
-                        if (string.Equals(entry.Method, method, StringComparison.OrdinalIgnoreCase) || entry.Method is null)
+                        string[]? captured = entry.HasParameters
+                            ? CaptureParameters(entry, span, ranges)
+                            : null;
+                        return RouteMatch.Ok(entry, captured);
+                    }
+
+                    if (entry.Method is not null)
+                    {
+                        shapeAllow ??= new string[snapshot.Length];
+                        bool exists = false;
+                        for (int k = 0; k < shapeAllow.Length; k++)
                         {
-                            found = RouteMatch.Ok(entry);
-                            hit = true;
-                            break;
+                            if (shapeAllow[k] == entry.Method) { exists = true; break; }
+                            if (shapeAllow[k] is null) { shapeAllow[k] = entry.Method; exists = true; break; }
                         }
+                        _ = exists;
                     }
                 }
-                if (hit) return found;
+                if (shapeAllow is not null)
+                {
+                    return RouteMatch.MethodNotAllowed(
+                        shapeAllow.Where(x => x is not null).Select(x => x!).ToArray());
+                }
             }
         }
 
@@ -233,29 +258,74 @@ public sealed class RouteTable
         return count;
     }
 
-    /// <summary>用 Span 版本逐段比较，避免分配子串。</summary>
-    private static bool SegmentsMatch(string[] routeSegments, ReadOnlySpan<char> path, Span<Range> ranges, int parts)
+    /// <summary>
+    /// 用 Span 版本逐段比较，避免分配子串。
+    /// <c>*</c> 与 <c>{name}</c> 匹配任意单段；字面量段大小写不敏感比较。
+    /// 热路径（方法筛选之前）不分配任何字符串。
+    /// </summary>
+    private static bool SegmentsShapeMatch(string[] routeSegments, ReadOnlySpan<char> path, Span<Range> ranges, int parts)
     {
         if (routeSegments.Length != parts) return false;
         for (int i = 0; i < routeSegments.Length; i++)
         {
-            if (routeSegments[i] == "*") continue;
-            ReadOnlySpan<char> seg = path[ranges[i]];
-            if (!seg.Equals(routeSegments[i].AsSpan(), StringComparison.OrdinalIgnoreCase)) return false;
+            string seg = routeSegments[i];
+            if (seg == "*" || IsParameterSegment(seg)) continue;
+            ReadOnlySpan<char> actual = path[ranges[i]];
+            if (!actual.Equals(seg.AsSpan(), StringComparison.OrdinalIgnoreCase)) return false;
         }
         return true;
     }
 
-    /// <summary>逐段比较，'*' 匹配任意单段。</summary>
-    private static bool SegmentsMatch(string[] routeSegments, string[] requestSegments)
+    /// <summary>仅在命中带参数路由后调用，按参数出现顺序截取段值。</summary>
+    private static string[] CaptureParameters(RouteEntry entry, ReadOnlySpan<char> path, Span<Range> ranges)
     {
-        if (routeSegments.Length != requestSegments.Length) return false;
-        for (int i = 0; i < routeSegments.Length; i++)
+        var values = new string[entry.ParameterNames.Length];
+        int k = 0;
+        for (int i = 0; i < entry.Segments.Length; i++)
         {
-            if (routeSegments[i] == "*") continue;
-            if (!string.Equals(routeSegments[i], requestSegments[i], StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsParameterSegment(entry.Segments[i]))
+            {
+                values[k++] = path[ranges[i]].ToString();
+            }
         }
-        return true;
+        return values;
+    }
+
+    private static bool IsParameterSegment(string segment)
+        => segment.Length >= 3 && segment[0] == '{' && segment[^1] == '}';
+
+    private static string[] ParseParameterNames(string[] segments)
+    {
+        List<string>? names = null;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            if (seg == "*") continue;
+
+            if (seg.Contains('{') || seg.Contains('}'))
+            {
+                if (!IsParameterSegment(seg))
+                {
+                    throw new ArgumentException(
+                        $"路径段 '{seg}' 无效：参数必须是完整的 '{{name}}' 段（不支持段内混合文本）。", nameof(segments));
+                }
+                string name = seg[1..^1];
+                if (name.Length == 0 || name.Any(c => c is '/' or '{' or '}' or '*' or ' '))
+                {
+                    throw new ArgumentException($"路径参数名 '{name}' 无效。", nameof(segments));
+                }
+                (names ??= new List<string>()).Add(name);
+            }
+        }
+        return names?.ToArray() ?? Array.Empty<string>();
+    }
+
+    private static int CompareSpecificity(RouteEntry a, RouteEntry b)
+    {
+        int aLiterals = a.Segments.Count(s => s != "*" && !IsParameterSegment(s));
+        int bLiterals = b.Segments.Count(s => s != "*" && !IsParameterSegment(s));
+        int cmp = bLiterals.CompareTo(aLiterals);
+        return cmp != 0 ? cmp : b.Order.CompareTo(a.Order);
     }
 
     /// <summary>清空全部路由。</summary>
@@ -311,21 +381,26 @@ public readonly struct RouteMatch
     /// <summary>方法不符时给出的 Allow 列表。</summary>
     public string[] AllowedMethods { get; }
 
+    /// <summary>路径参数捕获值（顺序与 <see cref="RouteEntry.ParameterNames"/> 一致）；无参数路由为 null。</summary>
+    public string[]? CapturedValues { get; }
+
     public bool IsMatched => Kind == RouteMatchKind.Matched;
 
-    private RouteMatch(RouteEntry? entry, RouteMatchKind kind, string[] allowedMethods)
+    private RouteMatch(RouteEntry? entry, RouteMatchKind kind, string[] allowedMethods, string[]? capturedValues)
     {
         Entry = entry;
         Kind = kind;
         AllowedMethods = allowedMethods;
+        CapturedValues = capturedValues;
     }
 
-    public static RouteMatch Ok(RouteEntry entry) => new(entry, RouteMatchKind.Matched, Array.Empty<string>());
+    public static RouteMatch Ok(RouteEntry entry, string[]? capturedValues = null) =>
+        new(entry, RouteMatchKind.Matched, Array.Empty<string>(), capturedValues);
 
-    public static RouteMatch NotFound() => new(null, RouteMatchKind.NotFound, Array.Empty<string>());
+    public static RouteMatch NotFound() => new(null, RouteMatchKind.NotFound, Array.Empty<string>(), null);
 
     public static RouteMatch MethodNotAllowed(string[] allowed) =>
-        new(null, RouteMatchKind.MethodNotAllowed, allowed);
+        new(null, RouteMatchKind.MethodNotAllowed, allowed, null);
 }
 
 public enum RouteMatchKind

@@ -139,6 +139,17 @@ public sealed class NanoWebServer : IAsyncDisposable
         return Use(mw.InvokeAsync);
     }
 
+    /// <summary>
+    /// 启用可选响应压缩（br / gzip）。应注册在 UseStaticFiles 与业务路由之前；
+    /// 与 Range / ETag / 304 的交互见 <see cref="ResponseCompressionMiddleware"/>。
+    /// </summary>
+    public NanoWebServer UseCompression(Action<CompressionOptions>? configure = null)
+    {
+        var options = new CompressionOptions();
+        configure?.Invoke(options);
+        return Use((req, res) => ResponseCompressionMiddleware.InvokeAsync(req, res, options));
+    }
+
     /// <summary>把路径加入免鉴权白名单。</summary>
     public NanoWebServer AllowAnonymous(string path)
     {
@@ -387,7 +398,8 @@ public sealed class NanoWebServer : IAsyncDisposable
 
             if (match.IsMatched)
             {
-                await match.Entry!.Handler(request, response).ConfigureAwait(false);
+                request.SetRouteValues(match.Entry!.ParameterNames, match.CapturedValues);
+                await match.Entry.Handler(request, response).ConfigureAwait(false);
                 return;
             }
 
