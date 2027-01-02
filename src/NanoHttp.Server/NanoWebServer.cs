@@ -24,6 +24,7 @@ public sealed class NanoWebServer : IAsyncDisposable
 {
     private readonly NanoHttpServer _http;
     private readonly RouteTable _routes = new();
+    private volatile bool _serverStopping;
     private readonly MiddlewarePipeline _pipeline = new();
     private readonly HashSet<string> _whiteList = new(StringComparer.OrdinalIgnoreCase);
     private Action<Exception, NanoRequest>? _exceptionObserver;
@@ -50,8 +51,14 @@ public sealed class NanoWebServer : IAsyncDisposable
     /// <summary>WebSocket 连接管理。启用后与 HTTP 共用同一端口。</summary>
     public WebSocketHub WebSockets { get; }
 
-    /// <summary>JWT 吊销名单。配合 <see cref="AuthMiddleware.Jwt"/> 使用。</summary>
+    /// <summary>默认内存 JWT 吊销名单。配合 <see cref="AuthMiddleware.Jwt"/> 使用。</summary>
     public TokenBlacklist Blacklist { get; } = new();
+
+    /// <summary>
+    /// 自定义 JWT 撤销存储（如 Redis / SQLite 持久实现）。为 null 时使用 <see cref="Blacklist"/>。
+    /// 应在调用 UseJwtAuth 之前设置，或直接通过 UseJwtAuth 的 store 重载传入。
+    /// </summary>
+    public ITokenRevocationStore? RevocationStore { get; set; }
 
     /// <summary>免鉴权路径集合（仅对精确路径生效）。</summary>
     public IReadOnlySet<string> WhiteList => _whiteList;
@@ -139,6 +146,21 @@ public sealed class NanoWebServer : IAsyncDisposable
         return Use(mw.InvokeAsync);
     }
 
+    /// <summary>托管静态文件并启用 rewrite / redirect / SPA fallback。</summary>
+    public NanoWebServer UseStaticFiles(string urlPrefix, string rootFolder, StaticFileOptions options)
+        => UseStaticFiles(urlPrefix, rootFolder, 0, options, NullLogger.Instance);
+
+    /// <summary>托管静态文件，同时指定缓存秒数、扩展选项与日志器。</summary>
+    public NanoWebServer UseStaticFiles(string urlPrefix, string rootFolder, int maxAgeSeconds,
+        StaticFileOptions options, ILogger? logger = null)
+    {
+        var mw = new StaticFilesMiddleware(urlPrefix, rootFolder, maxAgeSeconds, options)
+        {
+            Logger = logger ?? NullLogger.Instance,
+        };
+        return Use(mw.InvokeAsync);
+    }
+
     /// <summary>
     /// 启用可选响应压缩（br / gzip）。应注册在 UseStaticFiles 与业务路由之前；
     /// 与 Range / ETag / 304 的交互见 <see cref="ResponseCompressionMiddleware"/>。
@@ -163,11 +185,40 @@ public sealed class NanoWebServer : IAsyncDisposable
 
     /// <summary>启用 JWT 鉴权，并指定日志器。</summary>
     public NanoWebServer UseJwtAuth(string secret, TimeSpan? cleanupInterval, TimeSpan? clockSkew, ILogger logger)
+        => UseJwtAuthCore(secret, RevocationStore ?? Blacklist, cleanupInterval, clockSkew, logger);
+
+    /// <summary>启用 JWT 鉴权并注入自定义（可持久化的）令牌撤销存储。</summary>
+    public NanoWebServer UseJwtAuth(string secret, ITokenRevocationStore revocationStore,
+        TimeSpan? cleanupInterval = null, TimeSpan? clockSkew = null, ILogger? logger = null)
     {
-        Use(AuthMiddleware.Jwt(secret, _whiteList, Blacklist, clockSkew, logger));
+        ArgumentNullException.ThrowIfNull(revocationStore);
+        RevocationStore = revocationStore;
+        return UseJwtAuthCore(secret, revocationStore, cleanupInterval, clockSkew, logger ?? NullLogger.Instance);
+    }
+
+    private NanoWebServer UseJwtAuthCore(string secret, ITokenRevocationStore store,
+        TimeSpan? cleanupInterval, TimeSpan? clockSkew, ILogger logger)
+    {
+        Use(AuthMiddleware.Jwt(secret, _whiteList, store, clockSkew, logger));
         if (cleanupInterval is { } interval && interval > TimeSpan.Zero)
         {
-            Blacklist.StartAutoCleanup(interval);
+            if (store is TokenBlacklist bl)
+            {
+                bl.StartAutoCleanup(interval);
+            }
+            else
+            {
+                // 自定义存储：定期调用 CleanExpired（应用也可自管清理周期）
+                _ = Task.Run(async () =>
+                {
+                    while (!_serverStopping)
+                    {
+                        try { await Task.Delay(interval).ConfigureAwait(false); }
+                        catch { break; }
+                        try { store.CleanExpired(); } catch { /* 清理失败不中断服务 */ }
+                    }
+                });
+            }
         }
         return this;
     }
@@ -339,6 +390,7 @@ public sealed class NanoWebServer : IAsyncDisposable
     /// <summary>停止服务。</summary>
     public async Task StopAsync()
     {
+        _serverStopping = true;
         await _http.StopAsync().ConfigureAwait(false);
         await WebSockets.CloseAllAsync("Server stopped").ConfigureAwait(false);
         Blacklist.StopAutoCleanup();

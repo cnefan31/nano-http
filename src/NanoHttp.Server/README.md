@@ -12,12 +12,12 @@ CORS、限流、SSRF 防护、WebSocket Hub、每请求 DI 作用域、`ILogger`
 ## 安装与依赖
 
 ```bash
-dotnet add package NanoHttp.Server --version 1.5.0
+dotnet add package NanoHttp.Server --version 1.6.0
 ```
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
-| `NanoHttp` | 1.5.0（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
+| `NanoHttp` | 1.6.0（传递） | TCP 传输、Kestrel 移植解析、请求/响应模型 |
 | `Microsoft.Extensions.Logging.Abstractions` | 10.0.13 | `ILogger` 结构化日志 |
 | `Microsoft.Extensions.DependencyInjection.Abstractions` | 10.0.13 | 每请求 DI 作用域 |
 | `Microsoft.Extensions.Hosting.Abstractions` | 10.0.13 | `IHostedService` / 通用主机 |
@@ -110,6 +110,11 @@ await server.StartAsync();
 `MiddlewareDelegate` = `(NanoRequest, NanoResponse) => Task<bool>`，返回 `false` 表示本层已写出响应。
 `MiddlewarePipeline` 有 `Use` / `Clear` / `InvokeAsync(req, res, ct)`；内置 `AuthMiddleware.Jwt / SimpleToken / BearerToken`。
 
+静态托管可通过 `StaticFileOptions` 启用精确 rewrite / redirect 与 SPA fallback：
+`web.UseStaticFiles("/", wwwroot, new StaticFileOptions { Rewrites = [...], FallbackFile = "/index.html" })`。
+`StaticFileRewriteRule` 支持 `RewriteTo`（内部重写，仍受路径容纳与隐藏文件校验）与 `RedirectTo`（仅允许站内绝对路径，防开放重定向）。
+默认 `FallbackPredicate` 只认浏览器导航请求（`GET/HEAD` + `Sec-Fetch-Dest: document` + 最后一段无 '.'），避免把 API 404 兜底成 `index.html`；老客户端可自定义谓词。
+
 `UseCompression(Action<CompressionOptions>?)`：可选 br / gzip 响应压缩，需注册在 `UseStaticFiles` 前。
 协商 `Accept-Encoding`（br 优先、尊重 `q=0`），默认阈值 1024 字节，仅压缩文本 / JSON / JS / SVG / WASM / XML；
 带 `Range` 请求与 204/304 自动跳过；压缩时去掉 `Content-Length`（改 chunked）、加 `Vary: Accept-Encoding`、
@@ -128,6 +133,7 @@ await server.StartAsync();
 | `ParseQuery()` / `ParseForm()` | `Dictionary<string,string>` | 全量解析（form 仅 `application/x-www-form-urlencoded`） |
 | `GetToken()` / `ExtractToken()` | `string?` | 从 `Authorization: Bearer` 或 `nano_token` cookie 取 token |
 | `TryGetCookie(key, out value)` | `bool` | 取指定 cookie |
+| `GetRouteValue<T>(name)` | `T?` | 强类型读取 `{name}` 路径参数（零反射，与 `GetQuery<T>` 同类型转换） |
 | `SaveFileAsync(savePath, onProgress?, ct?)` | `Task<bool>` | 请求体流式落盘（带进度回调） |
 
 `ResponseExtensions`：`WriteAsync(content, contentType?, statusCode?, ct?)`、
@@ -158,6 +164,11 @@ await server.StartAsync();
 ---
 
 ## 安全
+
+JWT 吊销存储通过 `ITokenRevocationStore` 抽象，默认实现是内存 `TokenBlacklist`（重启即丢）；
+应用可通过 `web.UseJwtAuth(secret, myPersistentStore)` 注入 Redis / SQLite / 文件实现，
+或在调用前设置 `web.RevocationStore`。接口方法为 `Add(tokenId, expireAtUnixSeconds)` /
+`Contains(tokenId)` / `Remove(tokenId)` / `CleanExpired()`，第二参是绝对 Unix 秒时间戳（非 TTL）。
 
 | 组件 | API | 说明 |
 |---|---|---|

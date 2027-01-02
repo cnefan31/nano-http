@@ -1,5 +1,33 @@
 # 变更记录
 
+## 1.6.0（2027-01-02）
+
+继续落地 [issue #1](https://github.com/cnefan31/nano-http/issues/1) 第 6、7 项中适合核心库的部分；
+OpenAPI / 模型绑定契约生成不做（需独立 Roslyn 源生成器包，核心库无 DTO 元数据层）。
+
+### 新增
+
+- **6【低】静态托管 rewrite / redirect / SPA fallback**：`StaticFileOptions` +
+  `UseStaticFiles(prefix, root, StaticFileOptions)` 重载。
+  `StaticFileRewriteRule` 支持精确路径 `RewriteTo`（内部重写，仍走路径容纳校验、隐藏文件拒绝）
+  与 `RedirectTo`（仅允许站内绝对路径，挡 `//evil` 与 `http://evil` 开放重定向）。
+  `FallbackFile` 配合 `FallbackPredicate` 做 SPA 兜底，不改写 `request.Path`；
+  默认谓词只认浏览器导航请求（`GET/HEAD` + `Sec-Fetch-Dest: document` + 末段无 '.'），
+  绝不会把 API 的 `fetch()`（`Sec-Fetch-Dest: empty`）或 curl 误兜底成 `index.html`。
+- **7【低】JWT 撤销持久化抽象**：新增 `ITokenRevocationStore` 接口，
+  `TokenBlacklist` 实现它（默认内存行为不变）；`UseJwtAuth(secret, store, ...)` 与
+  `NanoWebServer.RevocationStore` 允许注入 Redis / SQLite / 文件等持久后端，
+  自定义 store 也支持可选 `CleanExpired` 定时清理，停机时自动停止。
+- **7 补充**：`req.GetRouteValue<T>(name)` 零反射强类型读取 `{name}` 路径参数，
+  与 `GetQuery<T>` 共用同一转换辅助（string/int/long/double/decimal/bool/DateTime/Guid/枚举）。
+
+### 测试与验证
+
+- `tests/NanoHttp.Tests` **127 → 137**：`StaticFileOptionsTests`(8)、
+  `TokenRevocationStoreTests`(2，含文件持久化跨服务重启)、`GetRouteValue<T>` 端到端。
+- 三套测试 137 / 37 / 146，三个 selftest 21 / 20 / 28，`security-test.sh` 27 / 27，
+  协议自测 14 / 14，NativeAOT 发布零 IL 警告。
+
 ## 1.5.0（2027-01-02）
 
 落地 [issue #1](https://github.com/cnefan31/nano-http/issues/1) 建议顺序的前四项（1 → 2 → 3 → 4），

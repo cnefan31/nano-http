@@ -9,7 +9,7 @@ namespace NanoHttp.Server.Security;
 /// <b>绝对 Unix 秒时间戳</b>，不是 TTL。传 TTL 会被当成 1970 年，条目立即失效。
 /// </para>
 /// </summary>
-public sealed class TokenBlacklist : IDisposable
+public sealed class TokenBlacklist : ITokenRevocationStore, IDisposable
 {
     private readonly ConcurrentDictionary<string, long> _entries = new(StringComparer.Ordinal);
     private readonly object _cleanupLock = new();

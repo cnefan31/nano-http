@@ -58,7 +58,7 @@ public static class AuthMiddleware
     public static MiddlewareDelegate Jwt(
         string secret,
         IReadOnlySet<string> whiteList,
-        TokenBlacklist? blacklist = null,
+        ITokenRevocationStore? blacklist = null,
         TimeSpan? clockSkew = null,
         ILogger? logger = null)
     {

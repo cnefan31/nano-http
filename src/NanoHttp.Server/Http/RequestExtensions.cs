@@ -35,8 +35,23 @@ public static class RequestExtensions
     public static T? GetQuery<T>(this NanoRequest request, string key)
     {
         string? raw = request.GetQuery(key);
-        if (string.IsNullOrEmpty(raw)) return default;
+        return string.IsNullOrEmpty(raw) ? default : ConvertValue<T>(raw);
+    }
 
+    /// <summary>
+    /// 强类型读取路径参数（配合 <c>{name}</c> 路由捕获）。转换失败或缺失时返回 default。
+    /// 支持 string/int/long/double/decimal/bool/DateTime/Guid/枚举，零反射、AOT 友好。
+    /// </summary>
+    public static T? GetRouteValue<T>(this NanoRequest request, string name)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (name is null || !request.RouteValues.TryGetValue(name, out string? raw)) return default;
+        return string.IsNullOrEmpty(raw) ? default : ConvertValue<T>(raw);
+    }
+
+    /// <summary>零反射字符串到标量与枚举的转换；失败返回 default。</summary>
+    internal static T? ConvertValue<T>(string raw)
+    {
         Type t = typeof(T);
         Type target = Nullable.GetUnderlyingType(t) ?? t;
 

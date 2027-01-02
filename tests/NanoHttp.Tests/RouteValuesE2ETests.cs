@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using NanoHttp.Http;
 using NanoHttp.Server;
+using NanoHttp.Server.Http;
 using Xunit;
 
 namespace NanoHttp.Tests;
@@ -21,6 +22,8 @@ public class RouteValuesE2ETests
         web.MapGet("/api/{tenant}/tags/{tag}", (req, res) =>
             res.WriteAsync($"tag:{req.RouteValues["tenant"]}/{req.RouteValues["tag"]}"));
         web.MapPut("/api/items/{id}", (req, res) => res.WriteAsync($"put:{req.RouteValues["id"]}"));
+        web.MapGet("/api/typed/{id}/{flag}", (req, res) =>
+            res.WriteAsync($"typed:{req.GetRouteValue<int>("id")}:{req.GetRouteValue<bool>("flag")}:{req.GetRouteValue<Guid>("id") == Guid.Empty}"));
         web.Listen("127.0.0.1", 0);
         await web.StartAsync();
         return (web, web.Http.BoundEndpoints[0].Port);
@@ -70,6 +73,9 @@ public class RouteValuesE2ETests
 
             string r5 = await RawAsync(port, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
             Assert.Contains("root", r5);
+
+            string r6 = await RawAsync(port, "GET /api/typed/42/true HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            Assert.Contains("typed:42:True:True", r6);
         }
         finally { await web.StopAsync(); await web.DisposeAsync(); }
     }
